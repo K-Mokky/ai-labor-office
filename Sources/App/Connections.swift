@@ -9,7 +9,7 @@ enum SourceKind: String, Codable, CaseIterable, Identifiable {
     case gjc          // ~/.gjc/stats.db
     case codex        // ~/.codex/sessions/**/*.jsonl
     case gemini       // ~/.gemini/tmp/*/chats/session-*.json
-    case cursor       // ~/.cursor/projects/**/agent-transcripts/**
+    case cursor       // IDE composers + ~/.cursor/projects/<id>/agent-transcripts/**
     case grok         // ~/.grok/grok.db + ~/.grok/sessions/**
 
     var id: String { rawValue }
@@ -73,7 +73,7 @@ enum SourceKind: String, Codable, CaseIterable, Identifiable {
         case .gjc: return "~/.gjc/stats.db"
         case .codex: return "~/.codex/sessions"
         case .gemini: return "~/.gemini/tmp"
-        case .cursor: return "~/.cursor/projects"
+        case .cursor: return "~/.cursor + Cursor IDE"
         case .grok: return "~/.grok"
         }
     }
@@ -86,7 +86,10 @@ enum SourceKind: String, Codable, CaseIterable, Identifiable {
         case .gjc: return fm.fileExists(atPath: SnapshotIO.realHome + "/.gjc/stats.db")
         case .codex: return fm.fileExists(atPath: SnapshotIO.realHome + "/.codex/sessions")
         case .gemini: return fm.fileExists(atPath: SnapshotIO.realHome + "/.gemini/tmp")
-        case .cursor: return fm.fileExists(atPath: SnapshotIO.realHome + "/.cursor/projects")
+        case .cursor:
+            return fm.fileExists(atPath: SnapshotIO.realHome + "/.cursor/projects")
+                || fm.fileExists(atPath: SnapshotIO.realHome
+                    + "/Library/Application Support/Cursor/User/globalStorage/state.vscdb")
         case .grok:
             return fm.fileExists(atPath: SnapshotIO.realHome + "/.grok/grok.db")
                 || fm.fileExists(atPath: SnapshotIO.realHome + "/.grok/sessions")

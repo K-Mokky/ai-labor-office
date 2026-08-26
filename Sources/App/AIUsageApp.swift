@@ -336,7 +336,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 /// The provider quota window backing a metric, when the provider reported one.
 private func quotaWindow(for metric: MetricKind, in snap: UsageSnapshot?) -> LimitWindow? {
     switch metric {
-    case .session: return snap?.limitWindow("5h")
+    case .session:
+        if let w = snap?.limitWindow("5h") { return w }
+        return snap?.providerKind == .cursor ? snap?.limitWindow("7d") : nil
     case .week: return snap?.limitWindow("7d")
     default: return nil
     }

@@ -206,6 +206,11 @@ struct PopoverView: View {
                     // breaks the weekly credits down by product (Build/Chat/Imagine).
                     grokProductCard(tint: tint)
                     grokWeekCard(snapshot: s, tint: tint)
+                } else if connection?.source == .cursor {
+                    StatCard(title: "세션 사용량", cost: s?.sessionCost, tokens: s?.sessionTokens,
+                             sub: sessionSub, fraction: s.flatMap { $0.fraction(for: .session) },
+                             tint: tint)
+                    cursorMonthCard(snapshot: s, tint: tint)
                 } else {
                     StatCard(title: "세션 사용량", cost: s?.sessionCost, tokens: s?.sessionTokens,
                              sub: sessionSub, fraction: s.flatMap { $0.fraction(for: .session) },
@@ -223,7 +228,9 @@ struct PopoverView: View {
     /// local-history fallback, which would misleadingly read ~100%.
     private var weekFraction: Double? {
         guard let s = snapshot else { return nil }
-        if connection?.source == .grok { return s.limitWindow("7d")?.usedFraction }
+        if connection?.source == .grok || connection?.source == .cursor {
+            return s.limitWindow("7d")?.usedFraction
+        }
         return s.fraction(for: .week)
     }
 
@@ -240,7 +247,8 @@ struct PopoverView: View {
     private var weekSub: String? {
         guard let s = snapshot else { return nil }
         if let w = s.limitWindow("7d") {
-            return "7일 한도 · \(resetText(w.resetsAt))\(staleSuffix(w))"
+            let label = connection?.source == .cursor ? "월간 한도" : "7일 한도"
+            return "\(label) · \(resetText(w.resetsAt))\(staleSuffix(w))"
         }
         return "최근 7일 · 역대 최고 대비"
     }
@@ -279,6 +287,49 @@ struct PopoverView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
+    }
+
+    /// Cursor's included-usage meter is a percent of the monthly allotment,
+    /// not dollars. The local API-price estimate stays a footnote.
+    private func cursorMonthCard(snapshot s: UsageSnapshot?, tint: Color) -> some View {
+        let fraction = s?.limitWindow("7d")?.usedFraction
+        return HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("월간 한도").font(.caption).foregroundStyle(.secondary)
+                Text(fraction.map(fmtPercent) ?? "—")
+                    .font(.title3.bold()).monospacedDigit()
+                HStack(spacing: 4) {
+                    if let tokens = s?.weekTokens {
+                        Text("\(fmtTokens(tokens)) tok")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if let sub = cursorMonthSub {
+                        Text("· \(sub)").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                }
+                if let cost = s?.weekCost, cost > 0 {
+                    Text("로컬 추정 \(fmtCost(cost)) · Cursor 한도와 별개")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let fraction {
+                Spacer(minLength: 0)
+                RingGauge(fraction: fraction, size: 34, lineWidth: 3.5,
+                          tint: tint, showLabel: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
+    }
+
+    private var cursorMonthSub: String? {
+        guard let s = snapshot else { return nil }
+        if let w = s.limitWindow("7d") {
+            return "\(resetText(w.resetsAt))\(staleSuffix(w))"
+        }
+        return "Cursor에 로그인돼 있으면 갱신돼요"
     }
 
     private var grokWeekSub: String? {

@@ -16,6 +16,7 @@ final class UsageStore: ObservableObject {
     @Published var snapshots: [String: UsageSnapshot] = [:]  // connection id → snapshot
     @Published var combined: UsageSnapshot?                  // all connections (widgets)
     @Published var grokBilling: GrokBilling?                 // xAI billing meter (grok only)
+    @Published var cursorBilling: CursorBilling?             // Cursor included-usage meter
     @Published var lastError: String?
     @Published var lastRefresh: Date?
 
@@ -62,7 +63,8 @@ final class UsageStore: ObservableObject {
                                         source: source,
                                         name: source.defaultName,
                                         colorHex: color.hexRGB,
-                                        metricKey: "session"))
+                                        metricKey: source == .cursor || source == .grok
+                                            ? "week" : "session"))
         ConnectionStore.save(connections)
         refresh()
     }
@@ -126,17 +128,25 @@ final class UsageStore: ObservableObject {
             let grokBilling = conns.contains { $0.source == .grok }
                 ? GrokUsageProbe.fetch() : nil
             let grokLimits = grokBilling.map { [$0.weeklyWindow] } ?? []
+            let cursorBilling = conns.contains { $0.source == .cursor }
+                ? CursorUsageProbe.fetch() : nil
+            let cursorLimits = cursorBilling.map { [$0.monthlyWindow] } ?? []
             var snaps: [String: UsageSnapshot] = [:]
             for c in conns {
                 snaps[c.id] = Self.aggregate(events: bySource[c.source] ?? [],
                                              now: now, claudeLimits: claudeLimits,
                                              gptLimits: gptLimits,
-                                             grokLimits: grokLimits)
+                                             grokLimits: grokLimits,
+                                             cursorLimits: cursorLimits,
+                                             preferredProvider: c.source.fallbackProviderKind)
             }
             let combined = Self.aggregate(events: bySource.values.flatMap { $0 },
                                           now: now, claudeLimits: claudeLimits,
                                           gptLimits: gptLimits,
-                                          grokLimits: grokLimits)
+                                          grokLimits: grokLimits,
+                                          cursorLimits: cursorLimits,
+                                          preferredProvider: Set(conns.map(\.source)).count == 1
+                                              ? conns.first?.source.fallbackProviderKind : nil)
 
             // Widgets can show the combined view or a single source.
             var payload = WidgetPayload(combined: combined)
@@ -150,6 +160,7 @@ final class UsageStore: ObservableObject {
                 self.snapshots = snaps
                 self.combined = combined
                 self.grokBilling = grokBilling
+                self.cursorBilling = cursorBilling
                 self.lastError = errors.isEmpty ? nil : errors.joined(separator: " / ")
                 self.lastRefresh = Date()
                 try? SnapshotIO.save(combined)          // legacy single-snapshot file
@@ -552,61 +563,241 @@ final class UsageStore: ObservableObject {
         return Array(byID.values) + anonymous
     }
 
-    // MARK: - Cursor agent transcripts
+    // MARK: - Cursor (IDE composers + agent transcripts)
 
-    /// Parses `~/.cursor/projects/**/agent-transcripts/**` — conversation
-    /// transcripts written by cursor-agent (Cursor CLI and the IDE's background
-    /// agents). Cursor records no token counts locally, so tokens are estimated
-    /// from text length (~4 chars/token) and cost from those estimates. The
-    /// model comes from Cursor's ai-code-tracking.db summaries when present,
-    /// and every turn in a session shares the session's last-update timestamp
-    /// (per-turn timestamps don't exist either).
+    /// Cursor usage lives in two places that overlap by conversation id:
+    ///
+    /// 1. The IDE's Composer store
+    ///    (`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`)
+    ///    — every Agent/Chat bubble, with per-bubble `createdAt` and (when
+    ///    present) `tokenCount` / `modelInfo`.
+    /// 2. `~/.cursor/projects/<id>/agent-transcripts/**` — cursor-agent JSONL
+    ///    (CLI and background agents). Walks only those directories so the
+    ///    canvases `node_modules` trees under `~/.cursor/projects` are skipped.
+    ///
+    /// Cursor rarely records token counts locally, so missing counts are
+    /// estimated from text length (~4 chars/token). A conversation that
+    /// already produced composer events is not counted again from its
+    /// transcript twin.
     static func loadCursorSessions() -> [UsageEvent] {
+        let composer = loadCursorComposerEvents()
+        var seen = Set(composer.ids)
+        var events = composer.events
+        events += loadCursorTranscriptEvents(excluding: &seen)
+        return events
+    }
+
+    private struct CursorTurn {
+        var inputChars = 0
+        var outputChars = 0
+        var inputTokens: Int? = nil
+        var outputTokens: Int? = nil
+        var model: String? = nil
+        var ts: Date? = nil
+    }
+
+    private struct CursorComposerLoad {
+        var events: [UsageEvent]
+        var ids: [String]
+    }
+
+    /// Composer bubbles in `cursorDiskKV` (`bubbleId:<composerId>:<bubbleId>`),
+    /// with model / timestamp fallbacks from `composerHeaders`.
+    private static func loadCursorComposerEvents() -> CursorComposerLoad {
+        let src = SnapshotIO.realHome
+            + "/Library/Application Support/Cursor/User/globalStorage/state.vscdb"
+        guard FileManager.default.fileExists(atPath: src) else {
+            return CursorComposerLoad(events: [], ids: [])
+        }
+        return (try? withSQLiteCopy(of: src, label: "cursor-composer") { db -> CursorComposerLoad in
+            let headers = cursorComposerHeaders(db)
+            var bubbles: [String: [CursorTurn]] = [:]
+            var stmt: OpaquePointer?
+            let sql = "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                return CursorComposerLoad(events: [], ids: [])
+            }
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let keyPtr = sqlite3_column_text(stmt, 0),
+                      let valPtr = sqlite3_column_text(stmt, 1) else { continue }
+                let key = String(cString: keyPtr)
+                let parts = key.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+                guard parts.count >= 3, parts[0] == "bubbleId" else { continue }
+                let cid = String(parts[1])
+                guard let obj = try? JSONSerialization.jsonObject(
+                        with: Data(String(cString: valPtr).utf8)) as? [String: Any],
+                      let turn = cursorComposerTurn(obj) else { continue }
+                bubbles[cid, default: []].append(turn)
+            }
+
+            var events: [UsageEvent] = []
+            var ids: [String] = []
+            for (cid, turns) in bubbles {
+                ids.append(cid)
+                let header = headers[cid]
+                let fallbackModel = header?.model ?? "cursor-auto"
+                let fallbackTs = header?.updatedAt ?? Date()
+                let ordered = turns.sorted {
+                    ($0.ts ?? .distantPast) < ($1.ts ?? .distantPast)
+                }
+                events += cursorEvents(from: ordered, fallbackModel: fallbackModel,
+                                       fallbackTs: fallbackTs)
+            }
+            return CursorComposerLoad(events: events, ids: ids)
+        }) ?? CursorComposerLoad(events: [], ids: [])
+    }
+
+    private static func cursorComposerHeaders(_ db: OpaquePointer) -> [String: CursorSummary] {
+        var stmt: OpaquePointer?
+        let sql = "SELECT composerId, createdAt, lastUpdatedAt, value FROM composerHeaders"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        defer { sqlite3_finalize(stmt) }
+        var out: [String: CursorSummary] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let idPtr = sqlite3_column_text(stmt, 0) else { continue }
+            let created = sqlite3_column_int64(stmt, 1)
+            let updated = sqlite3_column_int64(stmt, 2)
+            var model: String?
+            if let valPtr = sqlite3_column_text(stmt, 3),
+               let obj = try? JSONSerialization.jsonObject(
+                    with: Data(String(cString: valPtr).utf8)) as? [String: Any] {
+                model = cursorModel(from: obj)
+            }
+            let ms = updated > 0 ? updated : created
+            out[String(cString: idPtr)] = CursorSummary(
+                model: model,
+                updatedAt: ms > 0 ? cursorMillisDate(ms) : nil)
+        }
+        return out
+    }
+
+    /// One composer bubble. Type 1 = user, 2 = assistant; other types (tool
+    /// chips, thinking-only) still contribute text when present.
+    private static func cursorComposerTurn(_ obj: [String: Any]) -> CursorTurn? {
+        let type = jsonInt(obj["type"])
+        let text = cursorComposerChars(obj)
+        let tokens = obj["tokenCount"] as? [String: Any]
+        let inputTok = tokens.map { jsonInt($0["inputTokens"]) }
+        let outputTok = tokens.map { jsonInt($0["outputTokens"]) }
+        let model = cursorModel(from: obj)
+        let ts = cursorParseDate(obj["createdAt"] as? String)
+            ?? (obj["createdAt"] as? NSNumber).flatMap { cursorMillisDate($0.int64Value) }
+        var turn = CursorTurn()
+        turn.ts = ts
+        turn.model = model
+        if type == 1 {
+            turn.inputChars = text
+            if let inputTok, inputTok > 0 { turn.inputTokens = inputTok }
+        } else {
+            turn.outputChars = text
+            if let outputTok, outputTok > 0 { turn.outputTokens = outputTok }
+            if let inputTok, inputTok > 0 { turn.inputTokens = inputTok }
+        }
+        guard turn.inputChars + turn.outputChars > 0
+                || (turn.inputTokens ?? 0) + (turn.outputTokens ?? 0) > 0 else { return nil }
+        return turn
+    }
+
+    private static func cursorComposerChars(_ obj: [String: Any]) -> Int {
+        let text = (obj["text"] as? String)?.count ?? 0
+        let thinking: Int
+        switch obj["thinking"] {
+        case let s as String: thinking = s.count
+        case let d as [String: Any]: thinking = (d["text"] as? String)?.count ?? 0
+        default: thinking = 0
+        }
+        return text + thinking
+    }
+
+    private static func cursorModel(from obj: [String: Any]) -> String? {
+        if let m = obj["modelType"] as? String, !m.isEmpty { return m }
+        if let info = obj["modelInfo"] as? [String: Any],
+           let m = info["modelName"] as? String, !m.isEmpty { return m }
+        if let cfg = obj["modelConfig"] as? [String: Any] {
+            if let m = cfg["modelName"] as? String, !m.isEmpty, m != "default" { return m }
+            if let selected = cfg["selectedModels"] as? [[String: Any]],
+               let m = selected.first?["modelId"] as? String, !m.isEmpty { return m }
+        }
+        if let m = obj["modelName"] as? String, !m.isEmpty, m != "default" { return m }
+        return nil
+    }
+
+    /// Agent transcripts under each project's `agent-transcripts/` folder.
+    /// `excluding` is the set of composer conversation ids already counted.
+    private static func loadCursorTranscriptEvents(excluding seen: inout Set<String>)
+        -> [UsageEvent] {
         let fm = FileManager.default
         let root = SnapshotIO.realHome + "/.cursor/projects"
-        guard let en = fm.enumerator(atPath: root) else { return [] }
-
+        guard let projects = try? fm.contentsOfDirectory(atPath: root) else { return [] }
         let summaries = loadCursorSummaries()
 
-        // Composer-2 sessions ship a .jsonl and sometimes a .txt render of the
-        // same turns; prefer the jsonl and drop its .txt twin.
-        var rels: [String] = []
-        var jsonlStems = Set<String>()
-        for case let rel as String in en where rel.contains("agent-transcripts/") {
-            if rel.hasSuffix(".jsonl") {
-                rels.append(rel)
-                jsonlStems.insert(String(rel.dropLast(6)))
-            } else if rel.hasSuffix(".txt") {
-                rels.append(rel)
-            }
-        }
-
         var events: [UsageEvent] = []
-        for rel in rels {
-            if rel.hasSuffix(".txt"), jsonlStems.contains(String(rel.dropLast(4))) { continue }
-            let path = root + "/" + rel
-            guard let data = fm.contents(atPath: path),
-                  let text = String(data: data, encoding: .utf8) else { continue }
-
-            let stem = ((rel as NSString).lastPathComponent as NSString).deletingPathExtension
-            let summary = summaries[stem]
-            let model = summary?.model ?? "cursor-auto"
-            let ts = summary?.updatedAt
-                ?? ((try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date)
-                ?? Date()
-
-            let turns = rel.hasSuffix(".jsonl") ? cursorJSONLTurns(text) : cursorTextTurns(text)
-            for t in turns {
-                let input = t.inputChars / 4
-                let output = t.outputChars / 4
-                guard input + output > 0 else { continue }
-                let cost = estimateCost(model: model, input: input, output: output,
-                                        cacheRead: 0, cacheWrite: 0)
-                events.append(UsageEvent(ts: ts, model: model, tokens: input + output,
-                                         cost: cost, provider: "cursor"))
+        for project in projects {
+            let transcriptRoot = root + "/" + project + "/agent-transcripts"
+            guard let en = fm.enumerator(atPath: transcriptRoot) else { continue }
+            var rels: [String] = []
+            var jsonlStems = Set<String>()
+            for case let rel as String in en {
+                if rel.hasSuffix(".jsonl") {
+                    rels.append(rel)
+                    jsonlStems.insert(String(rel.dropLast(6)))
+                } else if rel.hasSuffix(".txt") {
+                    rels.append(rel)
+                }
+            }
+            for rel in rels {
+                if rel.hasSuffix(".txt"), jsonlStems.contains(String(rel.dropLast(4))) { continue }
+                let stem = ((rel as NSString).lastPathComponent as NSString).deletingPathExtension
+                if seen.contains(stem) { continue }
+                seen.insert(stem)
+                let path = transcriptRoot + "/" + rel
+                guard let data = fm.contents(atPath: path),
+                      let text = String(data: data, encoding: .utf8) else { continue }
+                let summary = summaries[stem]
+                let model = summary?.model ?? "cursor-auto"
+                let ts = summary?.updatedAt
+                    ?? ((try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date)
+                    ?? Date()
+                let turns = rel.hasSuffix(".jsonl") ? cursorJSONLTurns(text) : cursorTextTurns(text)
+                events += cursorEvents(from: turns, fallbackModel: model, fallbackTs: ts)
             }
         }
         return events
+    }
+
+    private static func cursorEvents(from turns: [CursorTurn], fallbackModel: String,
+                                     fallbackTs: Date) -> [UsageEvent] {
+        var pendingInput = 0
+        var pendingInTok: Int? = nil
+        var out: [UsageEvent] = []
+        func emit(_ t: CursorTurn) {
+            let inputTok = t.inputTokens ?? pendingInTok
+            let outputTok = t.outputTokens
+            let input = inputTok ?? (t.inputChars / 4)
+            let output = outputTok ?? (t.outputChars / 4)
+            pendingInput = 0
+            pendingInTok = nil
+            guard input + output > 0 else { return }
+            let model = t.model ?? fallbackModel
+            let ts = t.ts ?? fallbackTs
+            let cost = estimateCost(model: model, input: input, output: output,
+                                    cacheRead: 0, cacheWrite: 0)
+            out.append(UsageEvent(ts: ts, model: model, tokens: input + output,
+                                  cost: cost, provider: "cursor"))
+        }
+        for t in turns {
+            if t.outputChars == 0 && t.outputTokens == nil {
+                pendingInput += t.inputChars
+                if let tok = t.inputTokens { pendingInTok = (pendingInTok ?? 0) + tok }
+                continue
+            }
+            var merged = t
+            merged.inputChars += pendingInput
+            if merged.inputTokens == nil { merged.inputTokens = pendingInTok }
+            emit(merged)
+        }
+        return out
     }
 
     private struct CursorSummary {
@@ -634,11 +825,6 @@ final class UsageStore: ObservableObject {
             }
             return out
         }) ?? [:]
-    }
-
-    private struct CursorTurn {
-        var inputChars = 0
-        var outputChars = 0
     }
 
     /// JSONL transcript: `{role, message: {content: [{type: text|tool_use}]}}`.
@@ -693,6 +879,20 @@ final class UsageStore: ObservableObject {
         }
         flush()
         return turns
+    }
+
+    private static func cursorMillisDate(_ ms: Int64) -> Date {
+        Date(timeIntervalSince1970: Double(ms) / (ms > 1_000_000_000_000 ? 1000 : 1))
+    }
+
+    private static func cursorParseDate(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if let n = Int64(raw) { return cursorMillisDate(n) }
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return withFraction.date(from: raw) ?? plain.date(from: raw)
     }
 
     // MARK: - Grok (~/.grok)
@@ -964,7 +1164,9 @@ final class UsageStore: ObservableObject {
     static func aggregate(events: [UsageEvent], now: Date = Date(),
                           claudeLimits: [LimitWindow] = [],
                           gptLimits: [LimitWindow] = [],
-                          grokLimits: [LimitWindow] = []) -> UsageSnapshot {
+                          grokLimits: [LimitWindow] = [],
+                          cursorLimits: [LimitWindow] = [],
+                          preferredProvider: ProviderKind? = nil) -> UsageSnapshot {
         let cal = Calendar.current
         let todayKey = dayKeyFormatter.string(from: now)
         let weekStart = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now))!
@@ -1038,16 +1240,18 @@ final class UsageStore: ObservableObject {
         // cost, not merely whichever event happened most recently: one stray
         // event of another provider must not flip which quota the snapshot
         // reports (this matters most for the merged "all connections" view).
-        let provider = dominantProvider(events)
+        let provider = preferredProvider ?? dominantProvider(events)
         // Quotas belong to the provider account and are shared by every client
         // billing to it: Anthropic's 5h/7d windows apply to any Claude-backed
         // connection, the ChatGPT plan windows to any GPT-backed one, and
-        // Grok's weekly SuperGrok credits window to any xAI-backed one.
+        // Grok's weekly SuperGrok credits window to any xAI-backed one, and
+        // Cursor's included-usage window to any Cursor-backed one.
         let quota: [LimitWindow]
         switch provider {
         case .claude: quota = claudeLimits
         case .gpt: quota = gptLimits
         case .grok: quota = grokLimits
+        case .cursor: quota = cursorLimits
         default: quota = []
         }
 

@@ -17,7 +17,9 @@ struct ModelUsage: Codable, Identifiable, Hashable {
     var messages: Int
 }
 
-/// One provider-enforced quota window — Anthropic's rolling 5h / 7d limits.
+/// One provider-enforced quota window — Anthropic's rolling 5h / 7d limits,
+/// ChatGPT's 5h / weekly windows, Grok's weekly credits, or Cursor's monthly
+/// included-usage meter (reuses id `"7d"` so the existing week card lights up).
 /// These percentages are metered by the provider and cannot be reproduced from
 /// local cost logs, so they are read from the provider rather than estimated.
 struct LimitWindow: Codable, Hashable, Identifiable {
@@ -266,6 +268,8 @@ extension UsageSnapshot {
         switch metric {
         case .session:
             if let w = limitWindow("5h") { return w.usedFraction }
+            // Cursor has no 5h window; its monthly meter is stored as "7d".
+            if providerKind == .cursor, let w = limitWindow("7d") { return w.usedFraction }
             guard let m = sessionMaxCost, m > 0 else { return nil }
             return sessionCost / m
         case .today:
