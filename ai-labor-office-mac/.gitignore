@@ -1,0 +1,17 @@
+# swiftc 산출물. ./build.sh가 다시 만든다.
+build/
+*.app
+*.appex
+DerivedData/
+.swiftpm/
+
+# 로컬 도구·비밀
+.gjc/
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+
+# 버전별 DMG는 릴리스 에셋이다. 저장소에는 넣지 않는다.
+*.dmg

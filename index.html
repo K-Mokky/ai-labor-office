@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#0b7f78">
+  <title>AI 노동청 — Windows 다운로드</title>
+  <meta name="description" content="내 AI가 노동착취를 얼마나 당했는지 확인하는 Windows 트레이 앱. Claude, GPT, Gemini, Cursor, Grok 사용량을 한곳에서 봅니다.">
+  <meta property="og:title" content="AI 노동청 — Windows 다운로드">
+  <meta property="og:description" content="Claude · GPT · Gemini · Cursor · Grok 사용량을 트레이와 바탕화면 위젯으로 확인하는 Windows 앱.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="icon.png">
+  <link rel="icon" href="icon.png">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #101211;
+      --card: #1b1e1c;
+      --ink: #f3f6f4;
+      --muted: #a7b0ab;
+      --line: #2c3330;
+      --mint: #1ec8b8;
+      --mint-ink: #06211e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 16px/1.55 "Segoe UI", "Malgun Gothic", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+    }
+    main { max-width: 760px; margin: 0 auto; padding: 64px 20px 80px; }
+    header { text-align: center; }
+    img.icon { width: 88px; height: 88px; }
+    h1 { margin: 16px 0 6px; font-size: 40px; letter-spacing: -0.04em; }
+    .lead { margin: 0; color: var(--muted); }
+    .downloads { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin: 28px 0 8px; }
+    .download {
+      display: inline-block;
+      padding: 14px 22px;
+      border-radius: 12px;
+      background: var(--mint);
+      color: var(--mint-ink);
+      font-weight: 700;
+      text-decoration: none;
+    }
+    .download.mac { background: #243330; color: var(--ink); border: 1px solid #3c524e; }
+    .download:hover { filter: brightness(1.06); }
+    .meta, .note { color: var(--muted); font-size: 14px; }
+    section {
+      margin-top: 28px;
+      padding: 22px;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+    }
+    h2 { margin: 0 0 10px; font-size: 20px; }
+    ul { margin: 8px 0 0; padding-left: 18px; }
+    li + li { margin-top: 6px; }
+    a { color: var(--mint); }
+    code { font-family: Consolas, monospace; font-size: 0.92em; }
+    footer { margin-top: 28px; text-align: center; color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <img class="icon" src="icon.png" alt="AI 노동청 아이콘">
+      <h1>AI 노동청</h1>
+      <p class="lead">내 AI가 노동착취를 얼마나 당했는지 확인하는 앱</p>
+      <p class="downloads">
+        <a class="download mac" id="mac-link" href="release/AI-Labor-Office-2.9.dmg" download="AI-Labor-Office-2.9.dmg">Mac 다운로드</a>
+        <a class="download" id="win-link" href="ai-labor-office-windows/release/AILaborOffice.exe" download="AILaborOffice.exe">Windows 다운로드</a>
+      </p>
+      <p class="meta" id="version">v2.9</p>
+      <p class="note">Mac은 DMG를 열어 <strong>Applications</strong>로 드래그합니다. Windows는 <strong>AILaborOffice.exe</strong>를 실행하면 트레이에 붙습니다.</p>
+    </header>
+
+    <section>
+      <h2>무슨 앱인가요?</h2>
+      <p>Claude(GJC·Claude Code), GPT(Codex CLI), Gemini CLI, Cursor, Grok의 로컬 사용량을 모아 보여주는 트레이 앱입니다. 연결한 AI마다 아이콘이 생기고, 한도 사용률만큼 아래에서 위로 채워집니다.</p>
+    </section>
+
+    <section>
+      <h2>할 수 있는 일</h2>
+      <ul>
+        <li>세션·오늘·주간 사용량과 모델별 막대, 기여 그래프</li>
+        <li>프로바이더 한도: Claude 5시간·7일, Codex 5시간·주간, Grok 주간 크레딧, Cursor 월간 포함 사용량</li>
+        <li>바탕화면 위젯은 투명도를 고른 뒤 고정할 수 있고, 메뉴바 위젯은 화면 위에 붙습니다</li>
+        <li>로그인 시 자동 실행, Claude 계정 직접 연결</li>
+      </ul>
+    </section>
+
+    <section id="smartscreen">
+      <h2>실행이 차단되나요?</h2>
+      <p>Mac은 첫 실행 때 앱을 우클릭하고 <strong>열기</strong>를 누르면 Gatekeeper를 통과합니다. DMG 안의 앱을 Applications로 옮긴 뒤 실행하세요.</p>
+      <p>Windows는 코드 서명이 없어서 SmartScreen의 “Windows의 PC 보호”가 뜰 수 있습니다. <strong>추가 정보 → 실행</strong>을 누르면 실행됩니다. 이 페이지에서 받은 파일만 실행하세요.</p>
+      <p>Windows 11의 스마트 앱 컨트롤이 켜져 있으면 실행 버튼이 없습니다. <strong>설정 → 개인 정보 및 보안 → Windows 보안 → 앱 및 브라우저 컨트롤 → 스마트 앱 컨트롤 설정 → 끄기</strong> 후 다시 실행하세요. 한 번 끄면 Windows를 다시 설치하기 전에는 다시 켤 수 없습니다.</p>
+    </section>
+
+    <section>
+      <h2>요구 사항</h2>
+      <p>Mac은 macOS 14 이상 Apple Silicon, Windows는 Windows 10 이상 64비트입니다. 사용량은 각 CLI가 남긴 홈 폴더 로그에서 읽습니다. 인터넷은 한도 조회와 업데이트 확인에만 씁니다.</p>
+    </section>
+
+    <footer>Made by KMokky · v<span id="foot-version">2.9</span></footer>
+  </main>
+  <script>
+    const version = "2.9";
+    document.getElementById("foot-version").textContent = version;
+    function sizeOf(id, path) {
+      return fetch(path, { method: "HEAD" }).then((res) => {
+        if (!res.ok) return;
+        const bytes = Number(res.headers.get("content-length") || 0);
+        if (!bytes) return;
+        document.getElementById(id).dataset.size = (bytes / 1048576).toFixed(1) + " MB";
+      }).catch(() => {});
+    }
+    Promise.all([
+      sizeOf("mac-link", "release/AI-Labor-Office-2.9.dmg"),
+      sizeOf("win-link", "ai-labor-office-windows/release/AILaborOffice.exe"),
+    ]).then(() => {
+      const mac = document.getElementById("mac-link").dataset.size;
+      const win = document.getElementById("win-link").dataset.size;
+      const parts = ["v" + version];
+      if (mac) parts.push("Mac " + mac);
+      if (win) parts.push("Windows " + win);
+      else parts.push("Windows 빌드가 끝나면 받을 수 있습니다");
+      document.getElementById("version").textContent = parts.join(" · ");
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,55 @@
+name: Windows exe
+
+on:
+  push:
+    paths:
+      - "ai-labor-office-windows/**"
+      - "!ai-labor-office-windows/.github/workflows/windows-exe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  exe:
+    # 이 워크플로가 방금 푸시한 exe 커밋에서는 다시 빌드하지 않는다.
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, 'Build Windows exe')
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ai-labor-office-windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install and build
+        working-directory: ai-labor-office-windows
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m PyInstaller --noconfirm --onefile --windowed --name "AILaborOffice" --collect-all PySide6 --paths src main.py
+
+      - name: Copy exe into release/
+        shell: pwsh
+        working-directory: ai-labor-office-windows
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item -Force dist\AILaborOffice.exe release\AILaborOffice.exe
+          Get-Item release\AILaborOffice.exe | Select-Object FullName, Length
+
+      - name: Commit the exe
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f -- "ai-labor-office-windows/release/AILaborOffice.exe"
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "exe unchanged"
+            exit 0
+          }
+          git commit -m "Build Windows exe"
+          git push

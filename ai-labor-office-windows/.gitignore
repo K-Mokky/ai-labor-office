@@ -1,0 +1,20 @@
+# PyInstaller 산출물. .\build.ps1이 다시 만든다.
+build/
+dist/
+*.spec
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 로컬 도구·비밀
+.gjc/
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+
+# 다운로드용 exe. Actions만 release/AILaborOffice.exe를 force-add 한다.
+*.exe
+*.msi
