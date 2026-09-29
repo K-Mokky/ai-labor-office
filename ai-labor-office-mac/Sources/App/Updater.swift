@@ -24,6 +24,8 @@ final class Updater: ObservableObject {
     }
 
     static let repo = "K-Mokky/ai-labor-office"
+    /// 설치 페이지가 게시하는 버전. GitHub Release 태그와 별도로, 페이지의 latest.json이 기준이다.
+    static let pageLatest = URL(string: "https://ai-labor-office.mokky.store/latest.json")!
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var lastChecked: Date?
@@ -98,18 +100,39 @@ final class Updater: ObservableObject {
         }
     }
 
-    /// Latest (non-draft, non-prerelease) release; nil when the repo has none.
+    /// 설치 페이지의 latest.json. 페이지 버전이 앱보다 크면 그 태그의 DMG를 받는다.
+    /// 연결·계정은 번들 밖 Application Support에 있어서 교체해도 남지 않는다.
     static func fetchLatest() async throws -> Release? {
-        var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!)
+        var req = URLRequest(url: pageLatest, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw err("설치 페이지 응답이 없습니다") }
+        guard http.statusCode == 200 else { throw err("설치 페이지 HTTP \(http.statusCode)") }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw err("설치 페이지 버전을 읽지 못했습니다")
+        }
+        let versionText = (obj["version"] as? String) ?? (obj["tag"] as? String) ?? ""
+        guard let version = parse(versionText) else { throw err("설치 페이지 버전이 아닙니다: \(versionText)") }
+        let tag = (obj["tag"] as? String) ?? "v\(version.map(String.init).joined(separator: "."))"
+        if let mac = obj["mac"] as? String,
+           let url = URL(string: mac, relativeTo: pageLatest)?.absoluteURL {
+            return Release(tag: tag, version: version, dmgURL: url)
+        }
+        return try await fetchReleaseAsset(tag: tag, version: version)
+    }
+
+    /// latest.json에 DMG 경로가 없으면 같은 태그의 GitHub Release 에셋을 쓴다.
+    private static func fetchReleaseAsset(tag: String, version: [Int]) async throws -> Release {
+        var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases/tags/\(tag)")!)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.timeoutInterval = 15
         let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw err("응답이 없습니다") }
-        if http.statusCode == 404 { return nil }               // no releases yet
-        guard http.statusCode == 200 else { throw err("GitHub HTTP \(http.statusCode)") }
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tag = obj["tag_name"] as? String else { throw err("릴리스 응답을 읽지 못했습니다") }
-        guard let version = parse(tag) else { throw err("버전 태그가 아닙니다: \(tag)") }
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+            throw err("릴리스 \(tag)를 찾지 못했습니다")
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw err("릴리스 응답을 읽지 못했습니다")
+        }
         let assets = obj["assets"] as? [[String: Any]] ?? []
         let dmgs: [(String, URL)] = assets.compactMap { a in
             guard let name = a["name"] as? String, name.hasSuffix(".dmg"),
@@ -117,7 +140,6 @@ final class Updater: ObservableObject {
                   let url = URL(string: s) else { return nil }
             return (name, url)
         }
-        // Prefer the ASCII release name; older tags shipped AI-Nodongcheong-*.dmg.
         let dmg = dmgs.min(by: { a, b in
             func rank(_ name: String) -> Int {
                 if name.hasPrefix("AI-Labor-Office-") { return 0 }

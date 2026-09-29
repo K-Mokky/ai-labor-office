@@ -19,12 +19,13 @@ from .aggregate import aggregate, preferred_for
 from .autostart import is_enabled, set_enabled
 from .connections import AIConnection, ConnectionStore, IconStore, source_available
 from .icons import tray_icon
-from .loaders import SQLiteError, load_claude, load_codex, load_cursor, load_gemini, load_gjc, load_grok
+from .loaders import SQLiteError, load_agent_apps, load_claude, load_codex, load_cursor, load_gemini, load_gjc, load_grok
 from .models import SnapshotIO, UsageSnapshot
 from .desktop import DesktopWidget, default_widget, normalize_config, source_title
 from .oauth_flow import LoginSession
 from .probes import AccountTokenStore, fetch_claude_limits, fetch_cursor_billing, fetch_grok_billing
 from .updater import check as check_update
+from .updater import install as install_update
 from .updater import open_release
 from .windows import PopoverWindow, StatsWindow
 
@@ -69,6 +70,7 @@ class AppState(QObject):
             "gemini": ("gemini", load_gemini),
             "cursor": ("cursor", load_cursor),
             "grok": ("grok", load_grok),
+            "agentApps": ("agent", load_agent_apps),
         }
         for source, (label, loader) in loaders.items():
             if source not in wanted:
@@ -252,6 +254,14 @@ class AppState(QObject):
     def open_update(self) -> None:
         if self.update_info:
             open_release(self.update_info)
+
+    def install_update(self) -> str | None:
+        if not self.update_info:
+            return "확인할 업데이트가 없습니다"
+        error = install_update(self.update_info)
+        self.login_error = error
+        self.refreshed.emit()
+        return error
 
 
 class TrayApp:

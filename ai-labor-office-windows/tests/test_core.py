@@ -21,6 +21,7 @@ from ai_labor_office.loaders import (
 from ai_labor_office.models import UsageSnapshot, fmt_cost, fmt_percent, fmt_tokens, pretty_model_name
 from ai_labor_office.pricing import detect_provider, estimate_cost
 from ai_labor_office.updater import is_newer, parse_version
+from ai_labor_office.agent_apps import load_copilot
 
 
 def _now() -> datetime:
@@ -43,6 +44,9 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(pretty_model_name("gpt-5.2-codex"), "GPT 5.2 Codex")
 
     def test_version(self) -> None:
+        self.assertEqual(parse_version("v0.0.1"), [0, 0, 1])
+        self.assertTrue(is_newer([0, 0, 2], [0, 0, 1]))
+        self.assertFalse(is_newer([0, 0, 1], [2, 9]))
         self.assertEqual(parse_version("v2.9"), [2, 9])
         self.assertIsNone(parse_version("v2.9-beta"))
         self.assertTrue(is_newer([2, 10], [2, 9]))
@@ -187,5 +191,33 @@ class WidgetConfigTests(unittest.TestCase):
         self.assertTrue(made["id"])
 
 
+class AgentAppTests(unittest.TestCase):
+    def test_copilot_shutdown_delta_is_not_double_counted_here(self) -> None:
+        # 로더는 세션의 마지막 shutdown만 남긴다. 중간 스냅샷을 더하지 않는다.
+        from ai_labor_office import agent_apps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "session-state" / "s1"
+            root.mkdir(parents=True)
+            (root / "events.jsonl").write_text(
+                json.dumps({
+                    "type": "session.shutdown",
+                    "timestamp": "2026-09-29T05:00:00Z",
+                    "data": {"modelMetrics": {"gpt-5": {"usage": {
+                        "inputTokens": 100, "outputTokens": 20,
+                        "cacheReadTokens": 10, "cacheWriteTokens": 0,
+                    }}}},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            old = agent_apps.copilot_root
+            agent_apps.copilot_root = lambda: Path(tmp)
+            try:
+                events = load_copilot()
+            finally:
+                agent_apps.copilot_root = old
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].tokens, 120)
+        self.assertEqual(events[0].provider, "copilot")
 if __name__ == "__main__":
     unittest.main()

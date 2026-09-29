@@ -2,7 +2,7 @@
 
 내 AI가 노동착취를 얼마나 당했는지 확인하는 앱입니다. Claude(GJC·Claude Code), GPT(Codex CLI), Gemini CLI, Cursor, Grok의 로컬 사용량을 한곳에서 봅니다.
 
-현재 앱 버전은 **2.9**입니다. 이 소스 정리의 태그 이름은 `v0.0.1`입니다.
+현재 버전은 **0.0.1**입니다. Mac plist와 Windows `__version__`이 같은 번호를 씁니다.
 
 | | macOS | Windows |
 |---|---|---|

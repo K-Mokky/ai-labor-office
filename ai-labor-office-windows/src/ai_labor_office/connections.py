@@ -25,6 +25,7 @@ SOURCES = (
     "gemini",
     "cursor",
     "grok",
+    "agentApps",
 )
 
 SOURCE_META: dict[str, dict] = {
@@ -76,6 +77,14 @@ SOURCE_META: dict[str, dict] = {
         "group": "grok",
         "fallback": "grok",
     },
+    "agentApps": {
+        "name": "에이전트 앱",
+        "detail": "Claude Desktop, GitHub Copilot",
+        "subscription": 0,
+        "subscription_label": "",
+        "group": "agentApps",
+        "fallback": "generic",
+    },
 }
 
 ICON_STYLES = (
@@ -119,6 +128,10 @@ def source_available(source: str) -> bool:
     if source == "grok":
         root = paths.grok_root()
         return (root / "grok.db").is_file() or (root / "sessions").is_dir() or (root / "logs").is_dir()
+    if source == "agentApps":
+        from .agent_apps import agent_app_available
+
+        return agent_app_available()
     return False
 
 

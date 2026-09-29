@@ -195,6 +195,9 @@ class PopoverWindow(QWidget):
         row.addWidget(QLabel(f"새 버전 {info.get('tag', '')} 사용 가능"))
         row.addStretch(1)
         button = QPushButton("릴리스 열기")
+        install = QPushButton("업데이트")
+        install.clicked.connect(lambda: self.state.install_update())
+        row.addWidget(install)
         button.clicked.connect(lambda: self.state.open_update())
         row.addWidget(button)
         return frame
@@ -539,6 +542,9 @@ class PopoverWindow(QWidget):
         col.addWidget(unit)
 
         col.addWidget(_muted(f"버전 v{__version__}", dim=True))
+        check = QPushButton("업데이트 확인")
+        check.clicked.connect(self.state.check_updates)
+        col.addWidget(check)
         launch = QCheckBox("컴퓨터를 켤 때 자동으로 실행")
         launch.setChecked(bool(self.state.autostart_enabled()))
         launch.toggled.connect(self.state.set_autostart)

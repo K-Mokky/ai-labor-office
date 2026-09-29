@@ -29,6 +29,7 @@ __all__ = [
     "load_gemini",
     "load_cursor",
     "load_grok",
+    "load_agent_apps",
 ]
 
 

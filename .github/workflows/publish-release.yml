@@ -1,0 +1,63 @@
+name: Publish release
+
+# 버전 태그가 푸시되면 설치 페이지가 읽는 latest.json과 GitHub Release를 만든다.
+# 바이너리는 여기서 다시 빌드하지 않는다. 페이지가 가리키는 파일을 릴리스 에셋으로만 올린다.
+# 사용자 데이터(%APPDATA%, ~/Library)는 이 워크플로와 무관하다.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write latest.json from the tag
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          python3 - << PY
+          import json
+          from pathlib import Path
+          payload = {
+              "version": "${version}",
+              "tag": "${tag}",
+              "mac": "release/AI-Labor-Office-${version}.dmg",
+              "windows": "ai-labor-office-windows/release/AILaborOffice.exe",
+          }
+          Path("latest.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(payload)
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest.json
+          git diff --cached --quiet && echo "latest.json unchanged" && exit 0
+          git commit -m "Publish latest.json ${tag}"
+          git push
+
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          notes="설치 페이지의 최신 버전은 ${version}입니다. 앱 안의 연결·계정 파일은 설치 폴더 밖에 있어서 이 업데이트로 지워지지 않습니다."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$tag" --notes "$notes"
+          else
+            gh release create "$tag" --title "$tag" --notes "$notes"
+          fi
+          mac="release/AI-Labor-Office-${version}.dmg"
+          win="ai-labor-office-windows/release/AILaborOffice.exe"
+          assets=()
+          if [ -f "$mac" ]; then assets+=("$mac"); else echo "mac asset missing: $mac"; fi
+          if [ -f "$win" ]; then assets+=("$win"); else echo "windows asset missing: $win"; fi
+          if [ "${#assets[@]}" -gt 0 ]; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          fi

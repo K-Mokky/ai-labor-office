@@ -70,10 +70,10 @@
       <h1>AI 노동청</h1>
       <p class="lead">내 AI가 노동착취를 얼마나 당했는지 확인하는 앱</p>
       <p class="downloads">
-        <a class="download mac" id="mac-link" href="release/AI-Labor-Office-2.9.dmg" download="AI-Labor-Office-2.9.dmg">Mac 다운로드</a>
-        <a class="download" id="win-link" href="ai-labor-office-windows/release/AILaborOffice.exe" download="AILaborOffice.exe">Windows 다운로드</a>
+        <a class="download mac" id="mac-link" href="release/AI-Labor-Office-0.0.1.dmg">Mac 다운로드</a>
+        <a class="download" id="win-link" href="ai-labor-office-windows/release/AILaborOffice.exe">Windows 다운로드</a>
       </p>
-      <p class="meta" id="version">v2.9</p>
+      <p class="meta" id="version">버전 확인 중</p>
       <p class="note">Mac은 DMG를 열어 <strong>Applications</strong>로 드래그합니다. Windows는 <strong>AILaborOffice.exe</strong>를 실행하면 트레이에 붙습니다.</p>
     </header>
 
@@ -104,11 +104,9 @@
       <p>Mac은 macOS 14 이상 Apple Silicon, Windows는 Windows 10 이상 64비트입니다. 사용량은 각 CLI가 남긴 홈 폴더 로그에서 읽습니다. 인터넷은 한도 조회와 업데이트 확인에만 씁니다.</p>
     </section>
 
-    <footer>Made by KMokky · v<span id="foot-version">2.9</span></footer>
+    <footer>Made by KMokky · v<span id="foot-version">…</span></footer>
   </main>
   <script>
-    const version = "2.9";
-    document.getElementById("foot-version").textContent = version;
     function sizeOf(id, path) {
       return fetch(path, { method: "HEAD" }).then((res) => {
         if (!res.ok) return;
@@ -117,18 +115,26 @@
         document.getElementById(id).dataset.size = (bytes / 1048576).toFixed(1) + " MB";
       }).catch(() => {});
     }
-    Promise.all([
-      sizeOf("mac-link", "release/AI-Labor-Office-2.9.dmg"),
-      sizeOf("win-link", "ai-labor-office-windows/release/AILaborOffice.exe"),
-    ]).then(() => {
-      const mac = document.getElementById("mac-link").dataset.size;
-      const win = document.getElementById("win-link").dataset.size;
-      const parts = ["v" + version];
-      if (mac) parts.push("Mac " + mac);
-      if (win) parts.push("Windows " + win);
-      else parts.push("Windows 빌드가 끝나면 받을 수 있습니다");
-      document.getElementById("version").textContent = parts.join(" · ");
-    });
+    fetch("latest.json", { cache: "no-store" }).then((res) => res.ok ? res.json() : null).then((info) => {
+      if (!info || !info.version) return;
+      const version = info.version;
+      document.getElementById("foot-version").textContent = version;
+      document.getElementById("version").textContent = "v" + version;
+      const mac = document.getElementById("mac-link");
+      const win = document.getElementById("win-link");
+      if (info.mac) mac.href = info.mac;
+      if (info.windows) win.href = info.windows;
+      return Promise.all([
+        sizeOf("mac-link", mac.getAttribute("href")),
+        sizeOf("win-link", win.getAttribute("href")),
+      ]).then(() => {
+        const parts = ["v" + version];
+        if (mac.dataset.size) parts.push("Mac " + mac.dataset.size);
+        if (win.dataset.size) parts.push("Windows " + win.dataset.size);
+        else parts.push("Windows 빌드가 끝나면 받을 수 있습니다");
+        document.getElementById("version").textContent = parts.join(" · ");
+      });
+    }).catch(() => {});
   </script>
 </body>
 </html>

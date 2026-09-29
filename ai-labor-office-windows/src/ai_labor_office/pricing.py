@@ -49,6 +49,8 @@ def estimate_cost(model: str, input_tokens: int, output: int, cache_read: int, c
 def detect_provider(provider: str | None, model: str | None) -> str:
     p = (provider or "").lower()
     m = (model or "").lower()
+    if "copilot" in p:
+        return "copilot"
     if "cursor" in p or "composer" in m or "cursor" in m:
         return "cursor"
     if "xai" in p or "x-ai" in p or "grok" in p or "grok" in m:
