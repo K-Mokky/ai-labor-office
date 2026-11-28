@@ -1,6 +1,6 @@
 {
-  "version": "0.0.1",
-  "tag": "v0.0.1",
-  "mac": "release/AI-Labor-Office-0.0.1.dmg",
+  "version": "0.0.2",
+  "tag": "v0.0.2",
+  "mac": "release/AI-Labor-Office-0.0.2.dmg",
   "windows": "ai-labor-office-windows/release/AILaborOffice.exe"
 }

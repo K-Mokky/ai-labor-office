@@ -2,7 +2,7 @@
 
 기준은 https://ai-labor-office.mokky.store/latest.json 이다.
 받은 exe는 지금 실행 중인 파일 옆으로 받고, 종료 뒤에 헬퍼가 교체한다.
-연결·oauth·스냅샷은 %APPDATA%\\AI Labor Office 에 있으므로 교체해도 남지 않는다.
+연결·스냅샷은 %APPDATA%\\AI Labor Office 에 있으므로 교체해도 남지 않는다.
 """
 
 from __future__ import annotations

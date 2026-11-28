@@ -307,7 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let conn = store.connections.first(where: { $0.id == entry.connectionID }) {
             let snap = store.snapshots[conn.id]
             var kind = snap?.providerKind ?? .generic
-            if kind == .generic { kind = conn.source.fallbackProviderKind }
+            if kind == .generic { kind = conn.source.providerKind }
             let fraction = snap.flatMap { $0.fraction(for: conn.metric) }
             let customImage = conn.icon == .photo ? IconStore.load(conn.id) : nil
             view = FilledMenuBarIcon(style: conn.icon, provider: kind, fraction: fraction,

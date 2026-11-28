@@ -1,113 +1,100 @@
 import SwiftUI
 import AppKit
 
-// 연결할 수 있는 소스와 저장된 연결 목록.
+// 연결할 수 있는 AI와 저장된 연결 목록.
+// 연결 하나가 AI 하나다. 사용량과 한도는 그 AI의 공식 앱·CLI가 남긴 기록과 로그인에서만 읽는다.
 // 소스 키는 Windows connections.py와 같다. 바꾸면 양쪽 JSON이 어긋난다.
-// Claude Code와 GJC는 구독 그룹이 하나라 합산 통계에서 구독료를 한 번만 센다.
-// MARK: - Connectable AI sources
+// MARK: - Connectable AIs
 
-/// A usage data source the app knows how to read.
+/// A supported AI. Usage comes from the provider's own app / CLI on this machine.
 enum SourceKind: String, Codable, CaseIterable, Identifiable {
-    case claudeCode   // ~/.claude/projects/**/*.jsonl
-    case gjc          // ~/.gjc/stats.db
-    case codex        // ~/.codex/sessions/**/*.jsonl
-    case gemini       // ~/.gemini/tmp/*/chats/session-*.json
-    case cursor       // IDE composers + ~/.cursor/projects/<id>/agent-transcripts/**
-    case grok         // ~/.grok/grok.db + ~/.grok/sessions/**
+    case claude   // Claude Code CLI / Claude 앱: ~/.claude, Keychain "Claude Code-credentials"
+    case gpt      // Codex CLI / Codex 앱: ~/.codex, `codex app-server`
+    case gemini   // Antigravity 앱 / Gemini CLI: ~/.gemini
+    case grok     // Grok CLI: ~/.grok
+    case cursor   // Cursor 앱: state.vscdb + ~/.cursor
 
     var id: String { rawValue }
 
     var defaultName: String {
         switch self {
-        case .claudeCode: return "Claude Code"
-        case .gjc: return "GJC"
-        case .codex: return "Codex CLI"
-        case .gemini: return "Gemini CLI"
-        case .cursor: return "Cursor"
+        case .claude: return "Claude"
+        case .gpt: return "GPT"
+        case .gemini: return "Gemini"
         case .grok: return "Grok"
+        case .cursor: return "Cursor"
         }
     }
 
-    /// Flat monthly subscription this source typically bills against.
+    /// Flat monthly subscription this AI typically bills against.
     /// API-token estimates on the snapshot are a different meter.
-    var subscriptionUSD: Double? {
+    var subscriptionUSD: Double {
         switch self {
-        case .claudeCode, .gjc: return 200   // Claude Max
-        case .codex: return 200              // ChatGPT Pro / Codex
-        case .gemini: return 20              // Google AI Pro
-        case .cursor: return 20              // Cursor Pro
-        case .grok: return 300               // SuperGrok Heavy
+        case .claude: return 200   // Claude Max
+        case .gpt: return 200      // ChatGPT Pro
+        case .gemini: return 20    // Google AI Pro
+        case .grok: return 300     // SuperGrok Heavy
+        case .cursor: return 20    // Cursor Pro
         }
     }
 
     var subscriptionLabel: String {
         switch self {
-        case .claudeCode, .gjc: return "Claude Max"
-        case .codex: return "ChatGPT Pro"
+        case .claude: return "Claude Max"
+        case .gpt: return "ChatGPT Pro"
         case .gemini: return "Google AI Pro"
-        case .cursor: return "Cursor Pro"
         case .grok: return "SuperGrok Heavy"
-        }
-    }
-
-    /// Claude Code and GJC share one Anthropic Max bill; other sources bill separately.
-    var subscriptionGroup: String {
-        switch self {
-        case .claudeCode, .gjc: return "claude"
-        default: return rawValue
+        case .cursor: return "Cursor Pro"
         }
     }
 
     static func uniqueSubscriptions(in sources: [SourceKind]) -> [(label: String, usd: Double)] {
-        var seen = Set<String>()
-        var out: [(String, Double)] = []
-        for s in sources {
-            guard seen.insert(s.subscriptionGroup).inserted,
-                  let usd = s.subscriptionUSD else { continue }
-            out.append((s.subscriptionLabel, usd))
+        var seen = Set<SourceKind>()
+        return sources.compactMap { s in
+            seen.insert(s).inserted ? (s.subscriptionLabel, s.subscriptionUSD) : nil
         }
-        return out
     }
 
-
+    /// Which official app / CLI the usage is read from.
     var detail: String {
         switch self {
-        case .claudeCode: return "~/.claude/projects"
-        case .gjc: return "~/.gjc/stats.db"
-        case .codex: return "~/.codex/sessions"
-        case .gemini: return "~/.gemini/tmp"
-        case .cursor: return "~/.cursor + Cursor IDE"
-        case .grok: return "~/.grok"
+        case .claude: return "Claude Code CLI · Claude 앱"
+        case .gpt: return "Codex CLI · Codex 앱"
+        case .gemini: return "Antigravity · Gemini CLI"
+        case .grok: return "Grok CLI"
+        case .cursor: return "Cursor 앱"
         }
     }
 
-    /// Whether the source's data actually exists on this machine.
+    /// Whether the provider's app or CLI has left anything on this machine.
     var isAvailable: Bool {
         let fm = FileManager.default
+        let home = SnapshotIO.realHome
         switch self {
-        case .claudeCode: return fm.fileExists(atPath: SnapshotIO.realHome + "/.claude/projects")
-        case .gjc: return fm.fileExists(atPath: SnapshotIO.realHome + "/.gjc/stats.db")
-        case .codex: return fm.fileExists(atPath: SnapshotIO.realHome + "/.codex/sessions")
-        case .gemini: return fm.fileExists(atPath: SnapshotIO.realHome + "/.gemini/tmp")
-        case .cursor:
-            return fm.fileExists(atPath: SnapshotIO.realHome + "/.cursor/projects")
-                || fm.fileExists(atPath: SnapshotIO.realHome
-                    + "/Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+        case .claude:
+            return fm.fileExists(atPath: home + "/.claude")
+                || fm.fileExists(atPath: home + "/Library/Application Support/Claude")
+        case .gpt:
+            return fm.fileExists(atPath: home + "/.codex")
+        case .gemini:
+            return fm.fileExists(atPath: home + "/.gemini")
+                || fm.fileExists(atPath: "/Applications/Antigravity.app")
         case .grok:
-            return fm.fileExists(atPath: SnapshotIO.realHome + "/.grok/grok.db")
-                || fm.fileExists(atPath: SnapshotIO.realHome + "/.grok/sessions")
+            return fm.fileExists(atPath: home + "/.grok")
+        case .cursor:
+            return fm.fileExists(atPath: home + "/.cursor/projects")
+                || fm.fileExists(atPath: home
+                    + "/Library/Application Support/Cursor/User/globalStorage/state.vscdb")
         }
     }
 
-    /// Glyph to show before any events are loaded.
-    var fallbackProviderKind: ProviderKind {
+    var providerKind: ProviderKind {
         switch self {
-        case .claudeCode: return .claude
-        case .gjc: return .generic
-        case .codex: return .gpt
+        case .claude: return .claude
+        case .gpt: return .gpt
         case .gemini: return .gemini
-        case .cursor: return .cursor
         case .grok: return .grok
+        case .cursor: return .cursor
         }
     }
 }
@@ -180,11 +167,20 @@ struct AIConnection: Codable, Identifiable, Equatable {
 enum ConnectionStore {
     static let key = "aiConnections"
 
+    /// Entries whose source is no longer supported are skipped one by one so
+    /// the remaining connections survive.
     static func load() -> [AIConnection] {
         guard let data = UserDefaults.standard.data(forKey: key),
-              let conns = try? JSONDecoder().decode([AIConnection].self, from: data)
+              let entries = try? JSONDecoder().decode([Lenient].self, from: data)
         else { return [] }
-        return conns
+        return entries.compactMap(\.connection)
+    }
+
+    private struct Lenient: Decodable {
+        let connection: AIConnection?
+        init(from decoder: Decoder) throws {
+            connection = try? AIConnection(from: decoder)
+        }
     }
 
     static func save(_ connections: [AIConnection]) {

@@ -4,7 +4,7 @@ import SQLite3
 import WidgetKit
 
 // 사용량 수집과 집계의 중심.
-// 연결 목록을 읽고, 소스별 로더를 돌린 뒤 스냅샷을 만든다.
+// 연결한 AI마다 공식 앱·CLI의 로컬 기록을 읽고, 같은 로그인으로 한도를 조회한 뒤 스냅샷을 만든다.
 // 60초 갱신은 메뉴바가 보일 때만 돈다. 진행 중인 갱신 위에는 다음 한 번만 큐에 쌓는다.
 // SQLite는 원본을 열지 않고 WAL까지 복사한 임시 파일을 읽는다.
 struct UsageEvent {
@@ -21,6 +21,8 @@ final class UsageStore: ObservableObject {
     @Published var combined: UsageSnapshot?                  // all connections (widgets)
     @Published var grokBilling: GrokBilling?                 // xAI billing meter (grok only)
     @Published var cursorBilling: CursorBilling?             // Cursor included-usage meter
+    /// Why an AI's quota is missing or stale, with the fix (e.g. "claude auth login").
+    @Published var limitIssues: [SourceKind: String] = [:]
     @Published var lastError: String?
     @Published var lastRefresh: Date?
 
@@ -96,61 +98,70 @@ final class UsageStore: ObservableObject {
             guard let self else { return }
             var errors: [String] = []
             var bySource: [SourceKind: [UsageEvent]] = [:]
-            // ChatGPT quota logged by Codex CLI alongside its usage events.
-            var gptLimits: [LimitWindow] = []
+            var reports: [SourceKind: LimitReport] = [:]
+            var grokBilling: GrokBilling?
+            var cursorBilling: CursorBilling?
+            let lock = NSLock()
+            let group = DispatchGroup()
+
+            // One lane per AI: local history, then the quota read with the
+            // same app/CLI login. Lanes run in parallel because a CLI-backed
+            // probe (codex app-server, claude renewal) can take seconds.
             for source in Set(conns.map(\.source)) {
-                switch source {
-                case .gjc:
-                    do { bySource[.gjc] = try Self.loadGJCStats() }
-                    catch { errors.append("gjc: \(error.localizedDescription)") }
-                case .claudeCode:
-                    bySource[.claudeCode] = Self.loadClaudeProjects()
-                case .codex:
-                    let codex = Self.loadCodexSessions()
-                    bySource[.codex] = codex.events
-                    gptLimits = codex.limits
-                case .gemini:
-                    bySource[.gemini] = Self.loadGeminiSessions()
-                case .cursor:
-                    bySource[.cursor] = Self.loadCursorSessions()
-                case .grok:
-                    do { bySource[.grok] = try Self.loadGrokUsage() }
-                    catch { errors.append("grok: \(error.localizedDescription)") }
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { group.leave() }
+                    var events: [UsageEvent] = []
+                    var report = LimitReport()
+                    var loadError: String?
+                    switch source {
+                    case .claude:
+                        events = Self.loadClaudeProjects()
+                        report = ClaudeUsageProbe.fetch()
+                    case .gpt:
+                        let codex = Self.loadCodexSessions()
+                        events = codex.events
+                        report = CodexUsageProbe.fetch(logFallback: codex.limits)
+                    case .gemini:
+                        events = Self.loadGeminiSessions()
+                        report = GeminiUsageProbe.fetch()
+                    case .grok:
+                        do { events = try Self.loadGrokUsage() }
+                        catch { loadError = "grok: \(error.localizedDescription)" }
+                        let r = GrokUsageProbe.fetch()
+                        report = LimitReport(windows: r.billing.map { [$0.weeklyWindow] } ?? [],
+                                             issue: r.issue)
+                        lock.lock(); grokBilling = r.billing; lock.unlock()
+                    case .cursor:
+                        events = Self.loadCursorSessions()
+                        let r = CursorUsageProbe.fetch()
+                        report = LimitReport(windows: r.billing.map { [$0.monthlyWindow] } ?? [],
+                                             issue: r.issue)
+                        lock.lock(); cursorBilling = r.billing; lock.unlock()
+                    }
+                    lock.lock()
+                    bySource[source] = events
+                    reports[source] = report
+                    if let loadError { errors.append(loadError) }
+                    lock.unlock()
                 }
             }
+            group.wait()
 
             let now = Date()
-            // Provider-enforced 5h/7d quotas — only worth the network round-trip
-            // (and the Keychain/agent.db reads it does) when a Claude-backed
-            // connection can actually display them. A grok/gemini/cursor-only
-            // setup skipped this and stopped probing Anthropic every 60s.
-            let wantsClaudeQuota = conns.contains {
-                $0.source == .claudeCode || $0.source == .gjc
-            }
-            let claudeLimits = wantsClaudeQuota ? RateLimitProbe.fetch() : []
-            // Grok's official weekly credits meter, only when a Grok connection wants it.
-            let grokBilling = conns.contains { $0.source == .grok }
-                ? GrokUsageProbe.fetch() : nil
-            let grokLimits = grokBilling.map { [$0.weeklyWindow] } ?? []
-            let cursorBilling = conns.contains { $0.source == .cursor }
-                ? CursorUsageProbe.fetch() : nil
-            let cursorLimits = cursorBilling.map { [$0.monthlyWindow] } ?? []
+            var limitsByProvider: [ProviderKind: [LimitWindow]] = [:]
+            for (source, report) in reports { limitsByProvider[source.providerKind] = report.windows }
             var snaps: [String: UsageSnapshot] = [:]
             for c in conns {
-                snaps[c.id] = Self.aggregate(events: bySource[c.source] ?? [],
-                                             now: now, claudeLimits: claudeLimits,
-                                             gptLimits: gptLimits,
-                                             grokLimits: grokLimits,
-                                             cursorLimits: cursorLimits,
-                                             preferredProvider: c.source.fallbackProviderKind)
+                snaps[c.id] = Self.aggregate(events: bySource[c.source] ?? [], now: now,
+                                             limits: limitsByProvider,
+                                             preferredProvider: c.source.providerKind)
             }
-            let combined = Self.aggregate(events: bySource.values.flatMap { $0 },
-                                          now: now, claudeLimits: claudeLimits,
-                                          gptLimits: gptLimits,
-                                          grokLimits: grokLimits,
-                                          cursorLimits: cursorLimits,
+            let combined = Self.aggregate(events: bySource.values.flatMap { $0 }, now: now,
+                                          limits: limitsByProvider,
                                           preferredProvider: Set(conns.map(\.source)).count == 1
-                                              ? conns.first?.source.fallbackProviderKind : nil)
+                                              ? conns.first?.source.providerKind : nil)
+            let issues = reports.compactMapValues(\.issue)
 
             // Widgets can show the combined view or a single source.
             var payload = WidgetPayload(combined: combined)
@@ -165,6 +176,7 @@ final class UsageStore: ObservableObject {
                 self.combined = combined
                 self.grokBilling = grokBilling
                 self.cursorBilling = cursorBilling
+                self.limitIssues = issues
                 self.lastError = errors.isEmpty ? nil : errors.joined(separator: " / ")
                 self.lastRefresh = Date()
                 try? SnapshotIO.save(combined)          // legacy single-snapshot file
@@ -178,7 +190,7 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    // MARK: - GJC stats.db (SQLite)
+    // MARK: - SQLite
 
     enum StoreError: LocalizedError {
         case sqlite(String)
@@ -214,130 +226,32 @@ final class UsageStore: ObservableObject {
         return try body(db)
     }
 
-    /// ~/.gjc/stats.db 와, 그 오프셋 이후의 agent 세션 jsonl.
-    /// DB가 없으면 세션 로그만 읽는다. stats.db는 가끔 갱신되는 캐시라 오늘 사용량이 빠질 수 있다.
-    static func loadGJCStats() throws -> [UsageEvent] {
-        let fm = FileManager.default
-        let src = SnapshotIO.realHome + "/.gjc/stats.db"
-        let sessionsRoot = SnapshotIO.realHome + "/.gjc/agent/sessions"
-        guard fm.fileExists(atPath: src) else {
-            // No stats.db yet — read usage straight from the session logs.
-            return loadGJCSessionEvents(root: sessionsRoot, offsets: [:])
-        }
-
-        let (events, offsets) = try withSQLiteCopy(of: src, label: "gjc") { db in
-            var stmt: OpaquePointer?
-            var hasProvider = true
-            let sql = "SELECT timestamp, model, total_tokens, cost_total, provider FROM messages"
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK {
-                hasProvider = false
-                let legacy = "SELECT timestamp, model, total_tokens, cost_total FROM messages"
-                guard sqlite3_prepare_v2(db, legacy, -1, &stmt, nil) == SQLITE_OK else {
-                    throw StoreError.sqlite(String(cString: sqlite3_errmsg(db)))
-                }
-            }
-            defer { sqlite3_finalize(stmt) }
-
-            var events: [UsageEvent] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let tsMs = sqlite3_column_int64(stmt, 0)
-                guard let mPtr = sqlite3_column_text(stmt, 1) else { continue }
-                let model = String(cString: mPtr)
-                let tokens = Int(sqlite3_column_int64(stmt, 2))
-                let cost = sqlite3_column_double(stmt, 3)
-                let provider = hasProvider
-                    ? sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
-                    : ""
-                events.append(UsageEvent(
-                    ts: Date(timeIntervalSince1970: Double(tsMs) / 1000),
-                    model: model, tokens: tokens, cost: cost, provider: provider
-                ))
-            }
-
-            var offsets: [String: UInt64] = [:]
-            var offStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT session_file, offset FROM file_offsets", -1, &offStmt, nil) == SQLITE_OK {
-                while sqlite3_step(offStmt) == SQLITE_ROW {
-                    if let p = sqlite3_column_text(offStmt, 0) {
-                        offsets[String(cString: p)] = UInt64(sqlite3_column_int64(offStmt, 1))
-                    }
-                }
-            }
-            sqlite3_finalize(offStmt)
-            return (events, offsets)
-        }
-        // stats.db is a cache that gjc refreshes only occasionally, so it can
-        // lag live usage by days. Parse whatever each session log appended past
-        // the recorded ingestion offset so today/week/session include current use.
-        return events + loadGJCSessionEvents(root: sessionsRoot, offsets: offsets)
+    // MARK: - Claude Code / Claude 앱 transcript JSONL
+    /// Claude Code CLI의 ~/.claude/projects/**/*.jsonl과, Claude 앱이 자기 데이터 폴더에 남기는
+    /// 같은 형식의 세션 transcript. assistant 메시지만. 같은 message id는 마지막 기록만 남긴다.
+    /// 형식이 다른 파일은 아무 이벤트도 내지 않는다. 토큰을 글자 수로 추정하지 않는다.
+    static var claudeRoots: [String] {
+        let home = SnapshotIO.realHome
+        let app = home + "/Library/Application Support/Claude"
+        return [home + "/.claude/projects",
+                app + "/local-agent-mode-sessions",
+                app + "/claude-code-sessions"]
     }
-
-    /// Parses gjc session JSONL under `root`, skipping the byte prefix of each
-    /// file already ingested into stats.db (per its `file_offsets` table).
-    /// Offsets sit on line boundaries, so a tail read yields whole lines; a
-    /// half-written final line simply fails JSON parsing and is skipped.
-    static func loadGJCSessionEvents(root: String, offsets: [String: UInt64]) -> [UsageEvent] {
-        let fm = FileManager.default
-        guard let en = fm.enumerator(atPath: root) else { return [] }
-
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoPlain = ISO8601DateFormatter()
-
-        var byID: [String: UsageEvent] = [:]
-        var anonymous: [UsageEvent] = []
-
-        for case let rel as String in en where rel.hasSuffix(".jsonl") {
-            let path = root + "/" + rel
-            let start = offsets[path] ?? 0
-            guard let fh = FileHandle(forReadingAtPath: path) else { continue }
-            defer { try? fh.close() }
-            guard let end = try? fh.seekToEnd(), end > start else { continue }
-            try? fh.seek(toOffset: start)
-            guard let data = try? fh.readToEnd(),
-                  let text = String(data: data, encoding: .utf8) else { continue }
-
-            for line in text.split(separator: "\n") {
-                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                      obj["type"] as? String == "message",
-                      let msg = obj["message"] as? [String: Any],
-                      msg["role"] as? String == "assistant",
-                      let model = msg["model"] as? String,
-                      let usage = msg["usage"] as? [String: Any],
-                      let tsStr = (obj["timestamp"] as? String) ?? (msg["timestamp"] as? String),
-                      let ts = iso.date(from: tsStr) ?? isoPlain.date(from: tsStr)
-                else { continue }
-
-                let input = usage["input"] as? Int ?? 0
-                let output = usage["output"] as? Int ?? 0
-                let cacheRead = usage["cacheRead"] as? Int ?? 0
-                let cacheWrite = usage["cacheWrite"] as? Int ?? 0
-                let tokens = usage["totalTokens"] as? Int
-                    ?? (input + output + cacheRead + cacheWrite)
-                guard tokens > 0 else { continue }
-
-                let cost = ((usage["cost"] as? [String: Any])?["total"] as? Double)
-                    ?? estimateCost(model: model, input: input, output: output,
-                                    cacheRead: cacheRead, cacheWrite: cacheWrite)
-                let ev = UsageEvent(ts: ts, model: model, tokens: tokens, cost: cost,
-                                    provider: msg["provider"] as? String ?? "")
-                if let id = obj["id"] as? String {
-                    byID[id] = ev
-                } else {
-                    anonymous.append(ev)
-                }
-            }
-        }
-        return Array(byID.values) + anonymous
-    }
-
-    // MARK: - Claude Code project JSONL
-    /// ~/.claude/projects/**/*.jsonl. assistant 메시지만. 같은 message id는 마지막 기록만 남긴다.
 
     static func loadClaudeProjects() -> [UsageEvent] {
         let fm = FileManager.default
-        let root = SnapshotIO.realHome + "/.claude/projects"
-        guard let en = fm.enumerator(atPath: root) else { return [] }
+        var files: [String] = []
+        for root in claudeRoots {
+            guard let en = fm.enumerator(atPath: root) else { continue }
+            for case let rel as String in en {
+                let name = (rel as NSString).lastPathComponent
+                if name == "node_modules" || name == ".git" || name == "vm_bundles" {
+                    en.skipDescendants()
+                } else if rel.hasSuffix(".jsonl") {
+                    files.append(root + "/" + rel)
+                }
+            }
+        }
 
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -347,8 +261,8 @@ final class UsageStore: ObservableObject {
         var byMessageID: [String: UsageEvent] = [:]
         var anonymous: [UsageEvent] = []
 
-        for case let rel as String in en where rel.hasSuffix(".jsonl") {
-            guard let data = fm.contents(atPath: root + "/" + rel),
+        for path in files {
+            guard let data = fm.contents(atPath: path),
                   let text = String(data: data, encoding: .utf8) else { continue }
             for line in text.split(separator: "\n") {
                 guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
@@ -433,11 +347,8 @@ final class UsageStore: ObservableObject {
             events += parsed.events
             offerLimits(parsed.newestLimits)
         }
-        // A window whose reset already passed describes an expired quota
-        // period; showing it as current would be wrong, so drop it and let
-        // percentages fall back to local history.
-        let live = (newestLimits?.windows ?? []).filter { ($0.resetsAt ?? .distantFuture) > Date() }
-        return CodexData(events: events, limits: live)
+        // Expired windows are dropped by `CodexUsageProbe` when it falls back to these.
+        return CodexData(events: events, limits: newestLimits?.windows ?? [])
     }
 
     private static func parseCodexRollout(path: String)
@@ -499,12 +410,7 @@ final class UsageStore: ObservableObject {
             guard let w = rl[key] as? [String: Any],
                   let used = w["used_percent"] as? Double,
                   let minutes = w["window_minutes"] as? Int else { return nil }
-            let id: String, label: String
-            switch minutes {
-            case ...360: (id, label) = ("5h", "GPT 5 Hour")
-            case 10080: (id, label) = ("7d", "GPT Weekly")
-            default: return nil
-            }
+            guard let (id, label) = CodexUsageProbe.slot(minutes: minutes) else { return nil }
             let resets = (w["resets_at"] as? Double).map { Date(timeIntervalSince1970: $0) }
                 ?? (w["resets_in_seconds"] as? Double).map { asOf.addingTimeInterval($0) }
             return LimitWindow(id: id, label: label, usedFraction: used / 100,
@@ -1169,10 +1075,7 @@ final class UsageStore: ObservableObject {
     }
 
     static func aggregate(events: [UsageEvent], now: Date = Date(),
-                          claudeLimits: [LimitWindow] = [],
-                          gptLimits: [LimitWindow] = [],
-                          grokLimits: [LimitWindow] = [],
-                          cursorLimits: [LimitWindow] = [],
+                          limits: [ProviderKind: [LimitWindow]] = [:],
                           preferredProvider: ProviderKind? = nil) -> UsageSnapshot {
         let cal = Calendar.current
         let todayKey = dayKeyFormatter.string(from: now)
@@ -1248,19 +1151,7 @@ final class UsageStore: ObservableObject {
         // event of another provider must not flip which quota the snapshot
         // reports (this matters most for the merged "all connections" view).
         let provider = preferredProvider ?? dominantProvider(events)
-        // Quotas belong to the provider account and are shared by every client
-        // billing to it: Anthropic's 5h/7d windows apply to any Claude-backed
-        // connection, the ChatGPT plan windows to any GPT-backed one, and
-        // Grok's weekly SuperGrok credits window to any xAI-backed one, and
-        // Cursor's included-usage window to any Cursor-backed one.
-        let quota: [LimitWindow]
-        switch provider {
-        case .claude: quota = claudeLimits
-        case .gpt: quota = gptLimits
-        case .grok: quota = grokLimits
-        case .cursor: quota = cursorLimits
-        default: quota = []
-        }
+        let quota = limits[provider] ?? []
 
         return UsageSnapshot(
             generatedAt: now,

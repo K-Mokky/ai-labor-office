@@ -2,7 +2,8 @@
 
 각 `load_*`는 Mac UsageStore의 같은 이름 로더와 짝이다.
 경로는 paths.py가 고른다. Windows면 %APPDATA%/%USERPROFILE%, 그 외에는 Unix 경로다.
-반환은 UsageEvent 목록이다. Codex만 한도 창을 같이 돌려준다.
+반환은 UsageEvent 목록이다. Codex만 세션 기록에 남은 한도 창을 같이 돌려준다.
+토큰을 글자 수로 추정하지 않는다. 형식이 다른 파일은 이벤트를 내지 않는다.
 같은 메시지 id는 마지막 기록만 남긴다. 스트리밍이 같은 id를 여러 번 다시 쓰기 때문이다.
 """
 
@@ -15,21 +16,19 @@ from pathlib import Path
 
 from . import paths
 from .jsonutil import as_float, as_int, iter_jsonl, parse_epoch_ms, parse_iso, parse_json
+from .models import LimitWindow
 from .pricing import estimate_cost
 from .sqliteutil import SQLiteError, with_sqlite_copy
 
 __all__ = [
     "UsageEvent",
     "CodexData",
-    "LimitWindowLite",
     "SQLiteError",
-    "load_gjc",
     "load_claude",
     "load_codex",
     "load_gemini",
     "load_cursor",
     "load_grok",
-    "load_agent_apps",
 ]
 
 
@@ -43,23 +42,14 @@ class UsageEvent:
 
 
 @dataclass
-class LimitWindowLite:
-    id: str
-    label: str
-    used_fraction: float
-    resets_at: datetime | None
-    as_of: datetime | None
-
-
-@dataclass
 class CodexData:
     events: list[UsageEvent]
-    limits: list[LimitWindowLite]
+    limits: list[LimitWindow]
 
 
 # Codex rollout cache: append-only files, keyed by size. Process-local, same
 # as the macOS static cache.
-_codex_cache: dict[str, tuple[int, list[UsageEvent], tuple[datetime, list[LimitWindowLite]] | None]] = {}
+_codex_cache: dict[str, tuple[int, list[UsageEvent], tuple[datetime, list[LimitWindow]] | None]] = {}
 
 
 def _read_text(path: Path) -> str | None:
@@ -73,119 +63,30 @@ def _walk_files(root: Path, suffix: str):
     if not root.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in ("node_modules", ".git")]
+        dirnames[:] = [d for d in dirnames if d not in ("node_modules", ".git", "vm_bundles")]
         for name in filenames:
             if name.endswith(suffix):
                 yield Path(dirpath) / name
 
 
-# --- GJC -------------------------------------------------------------------
-
-
-# stats.db가 없으면 세션 jsonl만 읽는다. 있으면 DB 이벤트에, 기록된 오프셋 이후 로그만 더한다.
-def load_gjc() -> list[UsageEvent]:
-    src = paths.gjc_stats_db()
-    sessions = paths.gjc_sessions()
-    if not src.is_file():
-        return _load_gjc_sessions(sessions, {})
-    events, offsets = with_sqlite_copy(src, "gjc", _read_gjc_db)
-    return events + _load_gjc_sessions(sessions, offsets)
-
-
-def _read_gjc_db(conn) -> tuple[list[UsageEvent], dict[str, int]]:
-    events: list[UsageEvent] = []
-    has_provider = True
-    try:
-        rows = conn.execute(
-            "SELECT timestamp, model, total_tokens, cost_total, provider FROM messages"
-        )
-    except Exception:
-        has_provider = False
-        rows = conn.execute("SELECT timestamp, model, total_tokens, cost_total FROM messages")
-    for row in rows:
-        model = row[1]
-        if not model:
-            continue
-        provider = (row[4] or "") if has_provider else ""
-        events.append(
-            UsageEvent(
-                ts=datetime.fromtimestamp(int(row[0]) / 1000).astimezone(),
-                model=str(model),
-                tokens=int(row[2] or 0),
-                cost=float(row[3] or 0),
-                provider=str(provider),
-            )
-        )
-    offsets: dict[str, int] = {}
-    try:
-        for path, offset in conn.execute("SELECT session_file, offset FROM file_offsets"):
-            if path:
-                offsets[str(path)] = int(offset or 0)
-    except Exception:
-        pass
-    return events, offsets
-
-
-def _load_gjc_sessions(root: Path, offsets: dict[str, int]) -> list[UsageEvent]:
-    by_id: dict[str, UsageEvent] = {}
-    anonymous: list[UsageEvent] = []
-    for path in _walk_files(root, ".jsonl") or ():
-        start = offsets.get(str(path), 0)
-        try:
-            size = path.stat().st_size
-        except OSError:
-            continue
-        if size <= start:
-            continue
-        try:
-            with path.open("rb") as handle:
-                handle.seek(start)
-                text = handle.read().decode("utf-8", errors="replace")
-        except OSError:
-            continue
-        for obj in iter_jsonl(text):
-            if obj.get("type") != "message":
-                continue
-            msg = obj.get("message")
-            if not isinstance(msg, dict) or msg.get("role") != "assistant":
-                continue
-            model = msg.get("model")
-            usage = msg.get("usage")
-            if not isinstance(model, str) or not isinstance(usage, dict):
-                continue
-            ts = parse_iso(obj.get("timestamp") or msg.get("timestamp"))
-            if ts is None:
-                continue
-            inp = as_int(usage.get("input"))
-            out = as_int(usage.get("output"))
-            cache_read = as_int(usage.get("cacheRead"))
-            cache_write = as_int(usage.get("cacheWrite"))
-            tokens = as_int(usage.get("totalTokens"), inp + out + cache_read + cache_write)
-            if tokens <= 0:
-                continue
-            cost_obj = usage.get("cost")
-            recorded = as_float(cost_obj.get("total")) if isinstance(cost_obj, dict) else None
-            cost = recorded if recorded is not None else estimate_cost(
-                model, inp, out, cache_read, cache_write
-            )
-            event = UsageEvent(ts, model, tokens, cost, str(msg.get("provider") or ""))
-            msg_id = obj.get("id")
-            if isinstance(msg_id, str):
-                by_id[msg_id] = event
-            else:
-                anonymous.append(event)
-    return list(by_id.values()) + anonymous
-
-
 # --- Claude Code -----------------------------------------------------------
 
 
-# ~/.claude/projects/**/*.jsonl 의 assistant 메시지만 센다.
+# Claude Code CLI의 ~/.claude/projects/**/*.jsonl과, Claude 앱이 데이터 폴더에 남기는
+# 같은 형식의 세션 transcript에서 assistant 메시지만 센다.
 # 같은 message id는 스트리밍 재기록이라 마지막 것만 남긴다. 비용이 없으면 pricing.py로 추정한다.
+def claude_roots() -> list[Path]:
+    roots = [paths.claude_projects()]
+    for app in paths.claude_desktop_roots():
+        roots += [app / "local-agent-mode-sessions", app / "claude-code-sessions"]
+    return roots
+
+
 def load_claude() -> list[UsageEvent]:
     by_id: dict[str, UsageEvent] = {}
     anonymous: list[UsageEvent] = []
-    for path in _walk_files(paths.claude_projects(), ".jsonl") or ():
+    files = [path for root in claude_roots() for path in (_walk_files(root, ".jsonl") or ())]
+    for path in files:
         text = _read_text(path)
         if not text:
             continue
@@ -226,11 +127,11 @@ def load_claude() -> list[UsageEvent]:
 
 
 # ~/.codex/sessions/**/*.jsonl. 롤아웃은 append-only라 파일 크기가 같으면 캐시를 쓴다.
-# 가장 최근 rate_limits가 GPT 5시간·주간 창이 된다.
+# 가장 최근 rate_limits는 codex app-server를 못 읽을 때 쓰는 대체 한도다.
 def load_codex() -> CodexData:
     root = paths.codex_sessions()
     events: list[UsageEvent] = []
-    newest: tuple[datetime, list[LimitWindowLite]] | None = None
+    newest: tuple[datetime, list[LimitWindow]] | None = None
 
     def offer(candidate):
         nonlocal newest
@@ -252,13 +153,8 @@ def load_codex() -> CodexData:
         _codex_cache[key] = (size, parsed_events, parsed_limits)
         events.extend(parsed_events)
         offer(parsed_limits)
-    now = datetime.now().astimezone()
-    live = [
-        window
-        for window in (newest[1] if newest else [])
-        if (window.resets_at or datetime.max.replace(tzinfo=now.tzinfo)) > now
-    ]
-    return CodexData(events, live)
+    # 지난 창은 probes.fetch_gpt_limits가 대체값으로 쓸 때 걸러낸다.
+    return CodexData(events, newest[1] if newest else [])
 
 
 def _parse_codex_rollout(path: Path):
@@ -266,7 +162,7 @@ def _parse_codex_rollout(path: Path):
     if not text:
         return [], None
     events: list[UsageEvent] = []
-    newest: tuple[datetime, list[LimitWindowLite]] | None = None
+    newest: tuple[datetime, list[LimitWindow]] | None = None
     model = "gpt"
     for line in text.splitlines():
         if '"token_count"' not in line and '"turn_context"' not in line:
@@ -304,8 +200,8 @@ def _parse_codex_rollout(path: Path):
     return events, newest
 
 
-def _codex_windows(rate_limits: dict, as_of: datetime) -> list[LimitWindowLite]:
-    def window(key: str) -> LimitWindowLite | None:
+def _codex_windows(rate_limits: dict, as_of: datetime) -> list[LimitWindow]:
+    def window(key: str) -> LimitWindow | None:
         raw = rate_limits.get(key)
         if not isinstance(raw, dict):
             return None
@@ -314,9 +210,9 @@ def _codex_windows(rate_limits: dict, as_of: datetime) -> list[LimitWindowLite]:
         if used is None or minutes < 0 or "window_minutes" not in raw:
             return None
         if minutes <= 360:
-            wid, label = "5h", "GPT 5 Hour"
+            wid, label = "5h", "5시간 한도"
         elif minutes == 10080:
-            wid, label = "7d", "GPT Weekly"
+            wid, label = "7d", "주간 한도"
         else:
             return None
         resets = None
@@ -330,9 +226,9 @@ def _codex_windows(rate_limits: dict, as_of: datetime) -> list[LimitWindowLite]:
             from datetime import timedelta
 
             resets = as_of + timedelta(seconds=as_float(raw.get("resets_in_seconds")) or 0)
-        return LimitWindowLite(wid, label, used / 100, resets, as_of)
+        return LimitWindow(wid, label, used / 100, resets, as_of)
 
-    out: list[LimitWindowLite] = []
+    out: list[LimitWindow] = []
     primary = window("primary")
     if primary:
         out.append(primary)

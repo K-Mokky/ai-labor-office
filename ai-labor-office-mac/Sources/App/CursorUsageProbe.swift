@@ -30,13 +30,19 @@ enum CursorUsageProbe {
         return URLSession(configuration: cfg)
     }()
 
-    /// The live billing-cycle meter, or `nil` when no token can be obtained or
-    /// the report is unreadable. Synchronous: callers run on a background queue.
-    static func fetch() -> CursorBilling? {
-        guard let token = accessToken() else { return nil }
-        if let live = fetchLive(token: token) { return live }
-        guard let refreshed = refreshAccessToken() else { return nil }
-        return fetchLive(token: refreshed)
+    private static let loginHint = "Cursor 앱에서 다시 로그인하세요."
+
+    /// The live billing-cycle meter, or the reason it could not be read.
+    /// Synchronous: callers run on a background queue.
+    static func fetch() -> (billing: CursorBilling?, issue: String?) {
+        guard let token = accessToken() else {
+            return (nil, "Cursor 앱에 로그인돼 있지 않아요. \(loginHint)")
+        }
+        if let live = fetchLive(token: token) { return (live, nil) }
+        if let refreshed = refreshAccessToken(), let live = fetchLive(token: refreshed) {
+            return (live, nil)
+        }
+        return (nil, "Cursor가 저장된 로그인을 받지 않아요. \(loginHint)")
     }
 
     // MARK: - Credentials
@@ -181,7 +187,7 @@ struct CursorBilling {
     /// Reuses the existing `limitWindow("7d")` slot so the week card / week
     /// menu-bar fill light up. Cursor has no 5-hour session quota.
     var monthlyWindow: LimitWindow {
-        LimitWindow(id: "7d", label: "Cursor Monthly",
+        LimitWindow(id: "7d", label: "월간 한도",
                     usedFraction: fraction, resetsAt: periodEnd, asOf: fetchedAt)
     }
 }

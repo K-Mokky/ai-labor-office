@@ -1,8 +1,8 @@
-"""연결할 수 있는 AI 소스와 트레이 연결 저장.
+"""연결할 수 있는 AI와 트레이 연결 저장.
 
 Mac `Connections.swift`와 같은 소스 키를 쓴다.
+연결 하나가 AI 하나다. 사용량과 한도는 그 AI의 공식 앱·CLI가 남긴 기록과 로그인에서만 읽는다.
 저장 위치는 `%APPDATA%/AI Labor Office/connections.json`이다.
-Claude Code와 GJC는 구독 그룹이 같아서 합산 통계에서 구독료를 한 번만 센다.
 Cursor와 Grok은 5시간 창이 없어서 기본 채움 기준이 주간이다.
 """
 
@@ -19,71 +19,43 @@ from .models import SnapshotIO
 DEFAULT_COLOR = "00C7BE"
 
 SOURCES = (
-    "claudeCode",
-    "gjc",
-    "codex",
+    "claude",
+    "gpt",
     "gemini",
-    "cursor",
     "grok",
-    "agentApps",
+    "cursor",
 )
 
 SOURCE_META: dict[str, dict] = {
-    "claudeCode": {
-        "name": "Claude Code",
-        "detail": "%USERPROFILE%\\.claude\\projects",
+    "claude": {
+        "name": "Claude",
+        "detail": "Claude Code CLI · Claude 앱",
         "subscription": 200,
         "subscription_label": "Claude Max",
-        "group": "claude",
-        "fallback": "claude",
     },
-    "gjc": {
-        "name": "GJC",
-        "detail": "%USERPROFILE%\\.gjc\\stats.db",
-        "subscription": 200,
-        "subscription_label": "Claude Max",
-        "group": "claude",
-        "fallback": "generic",
-    },
-    "codex": {
-        "name": "Codex CLI",
-        "detail": "%USERPROFILE%\\.codex\\sessions",
+    "gpt": {
+        "name": "GPT",
+        "detail": "Codex CLI · Codex 앱",
         "subscription": 200,
         "subscription_label": "ChatGPT Pro",
-        "group": "codex",
-        "fallback": "gpt",
     },
     "gemini": {
-        "name": "Gemini CLI",
-        "detail": "%USERPROFILE%\\.gemini\\tmp",
+        "name": "Gemini",
+        "detail": "Antigravity · Gemini CLI",
         "subscription": 20,
         "subscription_label": "Google AI Pro",
-        "group": "gemini",
-        "fallback": "gemini",
-    },
-    "cursor": {
-        "name": "Cursor",
-        "detail": "%APPDATA%\\Cursor + %USERPROFILE%\\.cursor",
-        "subscription": 20,
-        "subscription_label": "Cursor Pro",
-        "group": "cursor",
-        "fallback": "cursor",
     },
     "grok": {
         "name": "Grok",
-        "detail": "%USERPROFILE%\\.grok",
+        "detail": "Grok CLI",
         "subscription": 300,
         "subscription_label": "SuperGrok Heavy",
-        "group": "grok",
-        "fallback": "grok",
     },
-    "agentApps": {
-        "name": "에이전트 앱",
-        "detail": "Claude Desktop, GitHub Copilot",
-        "subscription": 0,
-        "subscription_label": "",
-        "group": "agentApps",
-        "fallback": "generic",
+    "cursor": {
+        "name": "Cursor",
+        "detail": "Cursor 앱",
+        "subscription": 20,
+        "subscription_label": "Cursor Pro",
     },
 }
 
@@ -112,26 +84,19 @@ UNITS = (
 )
 
 
-# 설치 흔적이 있는 소스만 첫 연결 화면에 올린다. 없으면 연결해도 빈 아이콘만 생긴다.
+# 설치 흔적이 있는 AI만 첫 연결 화면에 올린다. 없으면 연결해도 빈 아이콘만 생긴다.
 def source_available(source: str) -> bool:
-    if source == "claudeCode":
-        return paths.claude_projects().is_dir()
-    if source == "gjc":
-        return paths.gjc_stats_db().is_file() or paths.gjc_sessions().is_dir()
-    if source == "codex":
-        return paths.codex_sessions().is_dir()
+    if source == "claude":
+        return (paths.home() / ".claude").is_dir() or bool(paths.claude_desktop_roots())
+    if source == "gpt":
+        return (paths.home() / ".codex").is_dir()
     if source == "gemini":
-        return paths.gemini_tmp().is_dir()
+        return paths.gemini_root().is_dir()
     if source == "cursor":
         state = paths.cursor_state_db()
         return paths.cursor_projects().is_dir() or (state is not None and state.is_file())
     if source == "grok":
-        root = paths.grok_root()
-        return (root / "grok.db").is_file() or (root / "sessions").is_dir() or (root / "logs").is_dir()
-    if source == "agentApps":
-        from .agent_apps import agent_app_available
-
-        return agent_app_available()
+        return paths.grok_root().is_dir()
     return False
 
 
@@ -140,15 +105,10 @@ def unique_subscriptions(sources: list[str]) -> list[tuple[str, float]]:
     out: list[tuple[str, float]] = []
     for source in sources:
         meta = SOURCE_META.get(source)
-        if not meta:
+        if not meta or source in seen:
             continue
-        group = meta["group"]
-        if group in seen:
-            continue
-        seen.add(group)
-        usd = meta.get("subscription")
-        if usd:
-            out.append((meta["subscription_label"], float(usd)))
+        seen.add(source)
+        out.append((meta["subscription_label"], float(meta["subscription"])))
     return out
 
 

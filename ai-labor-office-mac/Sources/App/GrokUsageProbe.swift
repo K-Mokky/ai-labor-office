@@ -31,11 +31,21 @@ enum GrokUsageProbe {
         return URLSession(configuration: cfg)
     }()
 
-    /// The live weekly credits meter, or `nil` when no token can be obtained or
-    /// the report is unreadable. Synchronous: callers run on a background queue.
-    static func fetch() -> GrokBilling? {
-        guard let token = accessToken() else { return nil }
-        return fetchLive(token: token)
+    private static let loginHint = "터미널에서 grok login 을 실행하세요."
+
+    /// The live weekly credits meter, or the reason it could not be read.
+    /// Synchronous: callers run on a background queue.
+    static func fetch() -> (billing: GrokBilling?, issue: String?) {
+        guard FileManager.default.fileExists(atPath: authPath) else {
+            return (nil, "Grok CLI에 로그인돼 있지 않아요. \(loginHint)")
+        }
+        guard let token = accessToken() else {
+            return (nil, "Grok 로그인이 만료됐어요. \(loginHint)")
+        }
+        guard let billing = fetchLive(token: token) else {
+            return (nil, "Grok 한도를 읽지 못했어요. 로그인이 만료됐다면 \(loginHint)")
+        }
+        return (billing, nil)
     }
 
     // MARK: - Credentials
@@ -213,7 +223,7 @@ struct GrokBilling {
     /// (`limitWindow("7d")` → 주간 카드 / 메뉴바 주간 채움). No 5h window: Grok
     /// has no session quota.
     var weeklyWindow: LimitWindow {
-        LimitWindow(id: "7d", label: "Grok Weekly",
+        LimitWindow(id: "7d", label: "주간 한도",
                     usedFraction: fraction, resetsAt: periodEnd, asOf: fetchedAt)
     }
 }

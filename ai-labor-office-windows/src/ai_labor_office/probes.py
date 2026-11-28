@@ -1,50 +1,55 @@
 """프로바이더 한도 조회.
 
-Mac 프로브와 같은 엔드포인트를 친다.
-CLI 리프레시 토큰은 쓰지 않는다. 예외는 이 앱이 직접 받은 Anthropic 쌍과,
-Grok OIDC 갱신(auth.json에 다시 기록)뿐이다.
-Cursor 갱신은 메모리에만 둔다. state.vscdb에 쓰지 않는다.
+Mac 프로브와 같은 엔드포인트와 같은 순서를 쓴다. 한도는 각 AI의 공식 앱·CLI 로그인으로만 읽는다.
+- Claude: Claude Code 로그인(~/.claude/.credentials.json). 만료되면 `claude -p /usage`로 CLI가 직접 갱신하게 한다.
+- GPT: `codex app-server`의 `account/rateLimits/read`. 실패하면 Codex 세션 기록의 마지막 한도.
+- Gemini: 실행 중인 Antigravity 언어 서버, 그다음 Gemini CLI 로그인으로 Code Assist 할당량.
+- Grok: Grok CLI OIDC(갱신하면 auth.json에 다시 기록). Cursor: IDE 토큰(갱신은 메모리에만).
+못 읽으면 LimitReport.issue에 이유와 해결 방법을 담는다.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime, timedelta
 
 from . import paths
-from .jsonutil import as_float, as_int, parse_epoch_ms, parse_iso
-from .models import LimitWindow
+from .jsonutil import as_float, parse_epoch_ms, parse_iso
+from .models import LimitWindow, pretty_model_name
 from .sqliteutil import SQLiteError, with_sqlite_copy
 
 ANTHROPIC_USAGE = "https://api.anthropic.com/api/oauth/usage"
 ANTHROPIC_BETA = "oauth-2025-04-20"
-ANTHROPIC_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-ANTHROPIC_REDIRECT = "https://console.anthropic.com/oauth/code/callback"
-ANTHROPIC_TOKEN = "https://console.anthropic.com/v1/oauth/token"
-LOCAL_REDIRECT = "http://127.0.0.1:54545/callback"
-
+CODE_ASSIST = "https://cloudcode-pa.googleapis.com/v1internal"
+GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 GROK_CREDITS = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 CURSOR_USAGE = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
 CURSOR_TOKEN = "https://api2.cursor.sh/oauth/token"
 CURSOR_CLIENT_FALLBACK = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
 
 _TIMEOUT = 8
-_lock = threading.Lock()
-_last_refresh_failure: datetime | None = None
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _request(url: str, *, method: str = "GET", headers: dict | None = None,
-             data: bytes | None = None, timeout: float = _TIMEOUT) -> tuple[int, bytes]:
+             data: bytes | None = None, timeout: float = _TIMEOUT,
+             context: ssl.SSLContext | None = None) -> tuple[int, bytes]:
     req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
@@ -66,274 +71,498 @@ def _form(fields: dict[str, str]) -> bytes:
     return urllib.parse.urlencode(fields, quote_via=urllib.parse.quote).encode("utf-8")
 
 
-# --- own Anthropic token ---------------------------------------------------
+# --- report + cache ----------------------------------------------------------
 
 
 @dataclass
-class OAuthPair:
-    access: str
-    refresh: str
-    expires: float  # ms since epoch
-
-    def fresh(self) -> bool:
-        return datetime.fromtimestamp(self.expires / 1000, tz=timezone.utc) > datetime.now(timezone.utc) + timedelta(seconds=60)
+class LimitReport:
+    windows: list[LimitWindow] = field(default_factory=list)
+    issue: str | None = None
 
 
-class AccountTokenStore:
-    @staticmethod
-    def path() -> Path:
-        return paths.support_dir() / "oauth.json"
+class ProbeCache:
+    """Spaces out live reads and keeps the last good windows.
 
-    @staticmethod
-    def load() -> OAuthPair | None:
-        try:
-            raw = json.loads(AccountTokenStore.path().read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        if not isinstance(raw, dict):
-            return None
-        access, refresh = raw.get("access"), raw.get("refresh")
-        if not isinstance(access, str) or not isinstance(refresh, str):
-            return None
-        return OAuthPair(access, refresh, float(raw.get("expires") or 0))
+    The Claude usage endpoint answers bursts with 429, and other clients poll
+    the same account. After a failure the last good windows stay visible,
+    stamped with their fetch time, until their reset time passes.
+    """
 
-    @staticmethod
-    def save(pair: OAuthPair) -> None:
-        path = AccountTokenStore.path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(
-            {"access": pair.access, "refresh": pair.refresh, "expires": pair.expires},
-            ensure_ascii=False,
+    def __init__(self, interval: float, backoff: float) -> None:
+        self.interval = interval
+        self.backoff = backoff
+        self._good: tuple[list[LimitWindow], datetime] | None = None
+        self._next_live = 0.0
+        self._issue: str | None = None
+        self._lock = threading.Lock()
+
+    def _stamped(self, now: datetime) -> list[LimitWindow]:
+        if not self._good:
+            return []
+        windows, at = self._good
+        return [
+            LimitWindow(w.id, w.label, w.used_fraction, w.resets_at, at)
+            for w in windows
+            if w.resets_at is None or w.resets_at > now
+        ]
+
+    def read(self, live) -> LimitReport:
+        with self._lock:
+            now = datetime.now().astimezone()
+            if time.monotonic() < self._next_live:
+                return LimitReport(self._stamped(now), self._issue)
+            report = live()
+            if report.issue is None and report.windows and all(w.as_of is None for w in report.windows):
+                self._good = (report.windows, now)
+                self._issue = None
+                self._next_live = time.monotonic() + self.interval
+                return report
+            self._issue = report.issue
+            self._next_live = time.monotonic() + self.backoff
+            kept = self._stamped(now)
+            return LimitReport(kept, report.issue) if kept else report
+
+
+# --- official CLIs ------------------------------------------------------------
+
+
+_cli_cache: dict[str, str | None] = {}
+
+
+def find_cli(name: str) -> str | None:
+    """The CLI the user runs: PATH first, then the usual install folders."""
+    if name in _cli_cache:
+        return _cli_cache[name]
+    home = paths.home()
+    extra = [
+        home / ".local" / "bin",
+        home / ".claude" / "local",
+        home / ".grok" / "bin",
+        home / ".npm-global" / "bin",
+        home / ".bun" / "bin",
+        paths.appdata() / "npm",
+        paths.localappdata() / "Programs" / "claude",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    search = os.pathsep.join([os.environ.get("PATH", "")] + [str(p) for p in extra])
+    found = shutil.which(name, path=search)
+    _cli_cache[name] = found
+    return found
+
+
+def run_cli(args: list[str], timeout: float, stdin: bytes | None = None) -> tuple[int, bytes] | None:
+    try:
+        done = subprocess.run(
+            args,
+            input=stdin,
+            stdin=None if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=tempfile.gettempdir(),
+            timeout=timeout,
+            creationflags=_NO_WINDOW,
         )
-        path.write_text(payload, encoding="utf-8")
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-
-    @staticmethod
-    def delete() -> None:
-        try:
-            AccountTokenStore.path().unlink()
-        except OSError:
-            pass
-
-    @staticmethod
-    def parse_pair(data: bytes) -> OAuthPair | None:
-        try:
-            obj = json.loads(data)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(obj, dict):
-            return None
-        access, refresh = obj.get("access_token"), obj.get("refresh_token")
-        if not isinstance(access, str) or not isinstance(refresh, str):
-            return None
-        expires_in = as_float(obj.get("expires_in")) or 3600
-        expires = (datetime.now().timestamp() + expires_in) * 1000
-        return OAuthPair(access, refresh, expires)
-
-    @staticmethod
-    def valid_access_token() -> str | None:
-        global _last_refresh_failure
-        pair = AccountTokenStore.load()
-        if pair is None:
-            return None
-        if pair.fresh():
-            return pair.access
-        with _lock:
-            again = AccountTokenStore.load()
-            if again and again.fresh():
-                return again.access
-            if _last_refresh_failure and (datetime.now() - _last_refresh_failure).total_seconds() < 15 * 60:
-                return None
-            status, body = _request(
-                ANTHROPIC_TOKEN,
-                method="POST",
-                headers={"Content-Type": "application/json"},
-                data=json.dumps({
-                    "grant_type": "refresh_token",
-                    "refresh_token": pair.refresh,
-                    "client_id": ANTHROPIC_CLIENT_ID,
-                }).encode("utf-8"),
-                timeout=15,
-            )
-            refreshed = AccountTokenStore.parse_pair(body) if status == 200 else None
-            if refreshed is None:
-                _last_refresh_failure = datetime.now()
-                return None
-            _last_refresh_failure = None
-            AccountTokenStore.save(refreshed)
-            return refreshed.access
-
-
-def exchange_code(code: str, verifier: str, redirect_uri: str, state: str | None) -> OAuthPair | None:
-    status, body = _request(
-        ANTHROPIC_TOKEN,
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        data=json.dumps({
-            "grant_type": "authorization_code",
-            "code": code,
-            "state": state or verifier,
-            "client_id": ANTHROPIC_CLIENT_ID,
-            "redirect_uri": redirect_uri,
-            "code_verifier": verifier,
-        }).encode("utf-8"),
-        timeout=15,
-    )
-    if status != 200:
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    return AccountTokenStore.parse_pair(body)
+    return done.returncode, done.stdout
+
+
+def converse_cli(args: list[str], requests: list[dict], timeout: float, match) -> dict | None:
+    """Writes JSON-lines requests to a server CLI and returns the first reply `match` accepts."""
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=tempfile.gettempdir(),
+            creationflags=_NO_WINDOW,
+        )
+    except OSError:
+        return None
+    answer: list[dict] = []
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            try:
+                obj = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(obj, dict) and match(obj):
+                answer.append(obj)
+                return
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    try:
+        assert proc.stdin is not None
+        for req in requests:
+            proc.stdin.write(json.dumps(req).encode("utf-8") + b"\n")
+        proc.stdin.flush()  # stdin stays open: closing it makes the server exit first
+        thread.join(timeout)
+    except OSError:
+        pass
+    finally:
+        proc.kill()
+        proc.wait()
+    return answer[0] if answer else None
 
 
 # --- Claude quota ----------------------------------------------------------
 
+_CLAUDE_LOGIN = "터미널에서 claude auth login 을 실행하세요."
+_claude_cache = ProbeCache(180, 180)
+_claude_last_renewal = 0.0
 
-def _claude_file_token() -> str | None:
-    path = paths.claude_credentials()
-    if not path.is_file():
-        return None
+
+def _claude_credentials() -> tuple[str, float] | None:
+    raws: list[str] = []
+    if sys.platform == "darwin":
+        out = run_cli(["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"], 5)
+        if out and out[0] == 0:
+            raws.append(out[1].decode("utf-8", "replace"))
     try:
-        obj = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    oauth = obj.get("claudeAiOauth") if isinstance(obj, dict) else None
-    if not isinstance(oauth, dict):
-        return None
-    token = oauth.get("accessToken")
-    expires = as_float(oauth.get("expiresAt"))
-    if not isinstance(token, str) or expires is None:
-        return None
-    if datetime.fromtimestamp(expires / 1000, tz=timezone.utc) <= datetime.now(timezone.utc) + timedelta(seconds=60):
-        return None
-    return token
-
-
-def _agent_db_token_and_cache() -> tuple[str | None, list[LimitWindow]]:
-    src = paths.gjc_agent_db()
-    if not src.is_file():
-        return None, []
-    try:
-        return with_sqlite_copy(src, "agent", _read_agent_db)
-    except SQLiteError:
-        return None, []
-
-
-def _read_agent_db(conn) -> tuple[str | None, list[LimitWindow]]:
-    token = None
-    try:
-        rows = conn.execute(
-            "SELECT data FROM auth_credentials WHERE provider = 'anthropic' AND credential_type = 'oauth'"
-        )
-        for (raw,) in rows:
-            if not raw:
-                continue
-            try:
-                obj = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            access = obj.get("access")
-            expires = as_float(obj.get("expires"))
-            if not isinstance(access, str) or expires is None:
-                continue
-            if datetime.fromtimestamp(expires / 1000, tz=timezone.utc) > datetime.now(timezone.utc) + timedelta(seconds=60):
-                token = access
-                break
-    except Exception:
-        token = None
-
-    newest: tuple[float, list[LimitWindow]] | None = None
-    try:
-        rows = conn.execute("SELECT value FROM cache WHERE key LIKE 'usage_cache:report:%'")
-        for (raw,) in rows:
-            if not raw:
-                continue
-            try:
-                obj = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            value = obj.get("value") if isinstance(obj, dict) else None
-            if not isinstance(value, dict):
-                continue
-            entries = value.get("limits")
-            if not isinstance(entries, list):
-                continue
-            fetched = as_float(value.get("fetchedAt")) or 0
-            as_of = datetime.fromtimestamp(fetched / 1000, tz=timezone.utc).astimezone() if fetched > 0 else None
-            windows: list[LimitWindow] = []
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                raw_id = entry.get("id")
-                amount = entry.get("amount")
-                if not isinstance(raw_id, str) or not isinstance(amount, dict):
-                    continue
-                used = as_float(amount.get("usedFraction"))
-                if used is None:
-                    continue
-                wid = raw_id.split(":")[-1]
-                if wid not in ("5h", "7d"):
-                    continue
-                window = entry.get("window") if isinstance(entry.get("window"), dict) else {}
-                resets = as_float(window.get("resetsAt"))
-                windows.append(LimitWindow(
-                    id=wid,
-                    label=str(entry.get("label") or ("Claude 5 Hour" if wid == "5h" else "Claude 7 Day")),
-                    used_fraction=used,
-                    resets_at=datetime.fromtimestamp(resets / 1000, tz=timezone.utc).astimezone() if resets else None,
-                    as_of=as_of,
-                ))
-            if windows and fetched >= (newest[0] if newest else -1):
-                newest = (fetched, windows)
-    except Exception:
+        raws.append(paths.claude_credentials().read_text(encoding="utf-8"))
+    except OSError:
         pass
-    return token, (newest[1] if newest else [])
+    for raw in raws:
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        oauth = obj.get("claudeAiOauth") if isinstance(obj, dict) else None
+        if not isinstance(oauth, dict):
+            continue
+        token = oauth.get("accessToken")
+        expires = as_float(oauth.get("expiresAt"))
+        if isinstance(token, str) and token and expires is not None:
+            return token, expires / 1000
+    return None
 
 
-def _fetch_claude_live(token: str) -> list[LimitWindow] | None:
-    status, body = _request(
-        ANTHROPIC_USAGE,
-        headers={"Authorization": f"Bearer {token}", "anthropic-beta": ANTHROPIC_BETA},
-    )
-    obj = _json_object(status, body)
-    if obj is None:
-        return None
+def _claude_renew_via_cli() -> bool:
+    """`claude -p /usage` is a local slash command ($0) that loads and, when
+    needed, refreshes the CLI's own login. The refresh token rotates on use, so
+    this app never spends it itself."""
+    global _claude_last_renewal
+    if time.monotonic() - _claude_last_renewal < 15 * 60 and _claude_last_renewal:
+        return False
+    claude = find_cli("claude")
+    if not claude:
+        return False
+    _claude_last_renewal = time.monotonic()
+    args = [claude, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config"]
+    return run_cli(args, 60) is not None
+
+
+def parse_claude_usage(obj: dict) -> list[LimitWindow]:
     windows: list[LimitWindow] = []
-    for wid, key, label in (("5h", "five_hour", "Claude 5 Hour"), ("7d", "seven_day", "Claude 7 Day")):
+    for wid, key, label in (("5h", "five_hour", "5시간 한도"), ("7d", "seven_day", "7일 한도")):
         raw = obj.get(key)
         if not isinstance(raw, dict):
             continue
         percent = as_float(raw.get("utilization"))
         if percent is None:
             continue
-        windows.append(LimitWindow(
-            id=wid,
-            label=label,
-            used_fraction=percent / 100,
-            resets_at=parse_iso(raw.get("resets_at") if isinstance(raw.get("resets_at"), str) else None),
-        ))
-    return windows or None
+        resets = raw.get("resets_at")
+        windows.append(LimitWindow(wid, label, percent / 100, parse_iso(resets if isinstance(resets, str) else None)))
+    return windows
 
 
-def fetch_claude_limits() -> list[LimitWindow]:
-    token, cached = _agent_db_token_and_cache()
-    candidates = []
-    own = AccountTokenStore.valid_access_token()
-    if own:
-        candidates.append(own)
-    if token:
-        candidates.append(token)
-    file_token = _claude_file_token()
-    if file_token:
-        candidates.append(file_token)
-    for candidate in candidates:
-        live = _fetch_claude_live(candidate)
-        if live:
-            return live
-    return cached
+def _claude_live() -> LimitReport:
+    creds = _claude_credentials()
+    if (creds is None or creds[1] - time.time() < 300) and _claude_renew_via_cli():
+        creds = _claude_credentials()
+    if creds is None:
+        return LimitReport(issue=f"Claude Code에 로그인돼 있지 않아요. {_CLAUDE_LOGIN}")
+    token, expires = creds
+    if not token or expires - time.time() < 300:
+        return LimitReport(issue=f"Claude 로그인이 만료됐어요. {_CLAUDE_LOGIN}")
+    status, body = _request(ANTHROPIC_USAGE, headers={"Authorization": f"Bearer {token}", "anthropic-beta": ANTHROPIC_BETA})
+    if status == 200:
+        windows = parse_claude_usage(_json_object(status, body) or {})
+        return LimitReport(windows) if windows else LimitReport(issue="Claude 한도 응답을 읽지 못했어요.")
+    if status in (401, 403):
+        return LimitReport(issue=f"Claude가 로그인을 거부했어요. {_CLAUDE_LOGIN}")
+    return LimitReport(issue="Claude 한도 서버가 응답하지 않았어요(요청 제한 또는 네트워크). 곧 다시 읽어요.")
+
+
+def fetch_claude_limits() -> LimitReport:
+    return _claude_cache.read(_claude_live)
+
+
+# --- GPT quota (Codex CLI) ---------------------------------------------------
+
+_codex_cache = ProbeCache(120, 120)
+
+
+def codex_slot(minutes: int) -> tuple[str, str] | None:
+    if minutes <= 360:
+        return "5h", "5시간 한도"
+    if minutes == 10080:
+        return "7d", "주간 한도"
+    return None
+
+
+def parse_codex_rate_limits(snapshot: dict) -> list[LimitWindow]:
+    out: list[LimitWindow] = []
+    for key in ("primary", "secondary"):
+        raw = snapshot.get(key)
+        if not isinstance(raw, dict):
+            continue
+        used = as_float(raw.get("usedPercent"))
+        minutes = as_float(raw.get("windowDurationMins"))
+        slot = codex_slot(int(minutes)) if minutes is not None else None
+        if used is None or slot is None or any(w.id == slot[0] for w in out):
+            continue
+        resets = as_float(raw.get("resetsAt"))
+        out.append(LimitWindow(slot[0], slot[1], used / 100,
+                               datetime.fromtimestamp(resets).astimezone() if resets else None))
+    return out
+
+
+def _codex_live() -> LimitReport:
+    codex = find_cli("codex")
+    if not codex:
+        return LimitReport(issue="Codex CLI를 찾지 못했어요. 세션 기록에 남은 한도만 보여줘요.")
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"clientInfo": {"name": "ai-labor-office", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"},
+    ]
+    reply = converse_cli([codex, "app-server"], requests, 20, lambda o: o.get("id") == 2)
+    if reply is None:
+        return LimitReport(issue="Codex CLI가 응답하지 않았어요.")
+    err = reply.get("error")
+    if isinstance(err, dict):
+        msg = str(err.get("message") or "").lower()
+        if "auth" in msg:
+            return LimitReport(issue="Codex에 로그인돼 있지 않아요. 터미널에서 codex login 을 실행하세요.")
+        return LimitReport(issue="Codex 한도를 읽지 못했어요.")
+    result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
+    limits = result.get("rateLimits")
+    if not isinstance(limits, dict):
+        return LimitReport(issue="Codex 한도 응답을 읽지 못했어요.")
+    windows = parse_codex_rate_limits(limits)
+    return LimitReport(windows, None if windows else "이 플랜에는 5시간·주간 한도가 없어요.")
+
+
+def fetch_gpt_limits(log_fallback: list[LimitWindow]) -> LimitReport:
+    report = _codex_cache.read(_codex_live)
+    if report.windows:
+        return report
+    now = datetime.now().astimezone()
+    fresh = [w for w in log_fallback if w.resets_at is None or w.resets_at > now]
+    return LimitReport(fresh, report.issue)
+
+
+# --- Gemini quota (Antigravity / Gemini CLI) ---------------------------------
+
+_gemini_cache = ProbeCache(120, 120)
+_GEMINI_LOGIN = "Antigravity를 켜 두거나 터미널에서 gemini 로 로그인하세요."
+_gemini_client: tuple[str, str] | None | bool = False
+
+
+def _most_used(models: list[tuple[str, float, datetime | None]], source: str) -> LimitWindow | None:
+    if not models:
+        return None
+    label, remaining, resets = min(models, key=lambda m: m[1])
+    return LimitWindow("5h", f"{source} · {label}", min(max(1 - remaining, 0), 1), resets)
+
+
+def parse_antigravity_status(obj: dict) -> list[LimitWindow]:
+    status = obj.get("userStatus") if isinstance(obj.get("userStatus"), dict) else {}
+    data = status.get("cascadeModelConfigData") if isinstance(status.get("cascadeModelConfigData"), dict) else {}
+    models = []
+    for config in data.get("clientModelConfigs") or []:
+        quota = config.get("quotaInfo") if isinstance(config, dict) else None
+        if not isinstance(quota, dict):
+            continue
+        # proto3 JSON omits zero values: a quota with no fraction is spent.
+        remaining = as_float(quota.get("remainingFraction")) or 0.0
+        reset = quota.get("resetTime")
+        models.append((str(config.get("label") or "Gemini"), remaining, parse_iso(reset if isinstance(reset, str) else None)))
+    window = _most_used(models, "Antigravity")
+    return [window] if window else []
+
+
+def parse_gemini_buckets(obj: dict) -> LimitWindow | None:
+    models = []
+    for bucket in obj.get("buckets") or []:
+        if not isinstance(bucket, dict):
+            continue
+        remaining = as_float(bucket.get("remainingFraction"))
+        if remaining is None:
+            continue
+        reset = bucket.get("resetTime")
+        models.append((pretty_model_name(str(bucket.get("modelId") or "gemini")), remaining,
+                       parse_iso(reset if isinstance(reset, str) else None)))
+    return _most_used(models, "Gemini CLI")
+
+
+def _antigravity_servers() -> list[tuple[str, list[int]]]:
+    """(csrf token, candidate ports) for each running Antigravity language server."""
+    rows: list[tuple[int, str]] = []
+    if sys.platform == "win32":
+        script = ("Get-CimInstance Win32_Process -Filter \"Name like 'language_server%'\" | "
+                  "Select-Object ProcessId,CommandLine | ConvertTo-Json")
+        out = run_cli(["powershell", "-NoProfile", "-Command", script], 10)
+        try:
+            data = json.loads(out[1]) if out and out[1].strip() else []
+        except json.JSONDecodeError:
+            data = []
+        for item in data if isinstance(data, list) else [data]:
+            if isinstance(item, dict) and item.get("CommandLine"):
+                rows.append((int(item.get("ProcessId") or 0), str(item["CommandLine"])))
+    else:
+        out = run_cli(["/bin/ps", "-axww", "-o", "pid=,command="], 5)
+        for line in (out[1].decode("utf-8", "replace").splitlines() if out else []):
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                rows.append((int(parts[0]), parts[1]))
+    servers = []
+    for pid, command in rows:
+        if "language_server" not in command or "antigravity" not in command.lower():
+            continue
+        csrf = re.search(r"--csrf_token[= ](\S+)", command)
+        if not csrf:
+            continue
+        ports = _listening_ports(pid)
+        ext = re.search(r"--extension_server_port[= ](\d+)", command)
+        if ext:
+            ports = [p for p in ports if p != int(ext.group(1))] + [int(ext.group(1))]
+        if ports:
+            servers.append((csrf.group(1), ports))
+    return servers
+
+
+def _listening_ports(pid: int) -> list[int]:
+    if sys.platform == "win32":
+        out = run_cli(["netstat", "-ano", "-p", "TCP"], 10)
+        lines = out[1].decode("utf-8", "replace").splitlines() if out else []
+        found = [re.search(r":(\d+)\s", line) for line in lines
+                 if "LISTENING" in line and line.strip().endswith(str(pid))]
+    else:
+        out = run_cli(["/usr/sbin/lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", str(pid)], 5)
+        lines = out[1].decode("utf-8", "replace").splitlines() if out else []
+        found = [re.search(r":(\d+) \(LISTEN\)", line) for line in lines]
+    return list(dict.fromkeys(int(m.group(1)) for m in found if m))
+
+
+def _antigravity_live() -> list[LimitWindow] | None:
+    loopback = ssl.create_default_context()
+    loopback.check_hostname = False
+    loopback.verify_mode = ssl.CERT_NONE  # the language server's self-signed loopback cert
+    body = json.dumps({"metadata": {"ideName": "antigravity", "extensionName": "antigravity", "locale": "en"}}).encode()
+    for csrf, ports in _antigravity_servers():
+        for port in ports:
+            for scheme in ("https", "http"):
+                status, data = _request(
+                    f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
+                    method="POST",
+                    headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                             "X-Codeium-Csrf-Token": csrf},
+                    data=body,
+                    timeout=4,
+                    context=loopback if scheme == "https" else None,
+                )
+                obj = _json_object(status, data)
+                if obj and "userStatus" in obj:
+                    return parse_antigravity_status(obj)
+    return None
+
+
+def _gemini_cli_client() -> tuple[str, str] | None:
+    """The installed-app OAuth client the Gemini CLI ships in its bundle."""
+    global _gemini_client
+    if _gemini_client is not False:
+        return _gemini_client or None
+    found = None
+    gemini = find_cli("gemini")
+    if gemini:
+        real = os.path.realpath(gemini)
+        candidates = [os.path.dirname(real)]
+        # npm on Windows installs a .cmd shim next to node_modules.
+        candidates.append(os.path.join(os.path.dirname(gemini), "node_modules", "@google", "gemini-cli", "bundle"))
+        for folder in candidates:
+            try:
+                names = [n for n in os.listdir(folder) if n.endswith(".js")]
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    with open(os.path.join(folder, name), encoding="utf-8", errors="ignore") as fh:
+                        text = fh.read()
+                except OSError:
+                    continue
+                cid = re.search(r'OAUTH_CLIENT_ID = "([^"]+)"', text)
+                secret = re.search(r'OAUTH_CLIENT_SECRET = "([^"]+)"', text)
+                if cid and secret:
+                    found = (cid.group(1), secret.group(1))
+                    break
+            if found:
+                break
+    _gemini_client = found
+    return found
+
+
+def _gemini_post(method: str, token: str, body: dict) -> dict | None:
+    status, data = _request(
+        f"{CODE_ASSIST}:{method}",
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        data=json.dumps(body).encode("utf-8"),
+    )
+    return _json_object(status, data)
+
+
+def _gemini_cli_live() -> LimitReport:
+    try:
+        creds = json.loads((paths.gemini_root() / "oauth_creds.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return LimitReport(issue=f"Gemini 로그인을 찾지 못했어요. {_GEMINI_LOGIN}")
+    if not isinstance(creds, dict):
+        return LimitReport(issue=f"Gemini 로그인을 찾지 못했어요. {_GEMINI_LOGIN}")
+    token = creds.get("access_token")
+    expiry = as_float(creds.get("expiry_date")) or 0
+    if not isinstance(token, str) or expiry / 1000 - time.time() < 60:
+        token = None
+        client = _gemini_cli_client()
+        refresh = creds.get("refresh_token")
+        if client and isinstance(refresh, str):
+            # Google refresh tokens do not rotate: renewing in memory leaves the CLI logged in.
+            status, data = _request(GOOGLE_TOKEN, method="POST",
+                                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                                    data=_form({"grant_type": "refresh_token", "refresh_token": refresh,
+                                                "client_id": client[0], "client_secret": client[1]}))
+            obj = _json_object(status, data)
+            token = obj.get("access_token") if obj else None
+    if not isinstance(token, str):
+        return LimitReport(issue=f"Gemini CLI 로그인이 만료됐어요. {_GEMINI_LOGIN}")
+    load = _gemini_post("loadCodeAssist", token, {"metadata": {
+        "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}})
+    project = load.get("cloudaicompanionProject") if load else None
+    if isinstance(project, dict):
+        project = project.get("id")
+    if not isinstance(project, str):
+        return LimitReport(issue="Gemini Code Assist 프로젝트를 찾지 못했어요.")
+    quota = _gemini_post("retrieveUserQuota", token, {"project": project})
+    if quota is None:
+        return LimitReport(issue="Gemini 한도를 읽지 못했어요.")
+    window = parse_gemini_buckets(quota)
+    return LimitReport([window]) if window else LimitReport(issue="Gemini 한도 응답이 비어 있어요.")
+
+
+def _gemini_live() -> LimitReport:
+    windows = _antigravity_live()
+    return LimitReport(windows) if windows else _gemini_cli_live()
+
+
+def fetch_gemini_limits() -> LimitReport:
+    return _gemini_cache.read(_gemini_live)
 
 
 # --- Grok quota ------------------------------------------------------------
@@ -358,7 +587,7 @@ class GrokBilling:
         return min(max(self.used_percent / 100, 0), 1)
 
     def weekly_window(self) -> LimitWindow:
-        return LimitWindow("7d", "Grok Weekly", self.fraction, self.period_end, self.fetched_at)
+        return LimitWindow("7d", "주간 한도", self.fraction, self.period_end, self.fetched_at)
 
 
 def _grok_write_auth(obj: dict) -> None:
@@ -429,10 +658,22 @@ def _grok_token() -> str | None:
     return env or None
 
 
-def fetch_grok_billing() -> GrokBilling | None:
+_GROK_LOGIN = "터미널에서 grok login 을 실행하세요."
+
+
+def fetch_grok_billing() -> tuple[GrokBilling | None, str | None]:
+    if not (paths.grok_root() / "auth.json").is_file():
+        return None, f"Grok CLI에 로그인돼 있지 않아요. {_GROK_LOGIN}"
     token = _grok_token()
     if not token:
-        return None
+        return None, f"Grok 로그인이 만료됐어요. {_GROK_LOGIN}"
+    billing = _grok_live(token)
+    if billing is None:
+        return None, f"Grok 한도를 읽지 못했어요. 로그인이 만료됐다면 {_GROK_LOGIN}"
+    return billing, None
+
+
+def _grok_live(token: str) -> GrokBilling | None:
     status, body = _request(
         GROK_CREDITS,
         headers={"Authorization": f"Bearer {token}", "X-XAI-Token-Auth": "xai-grok-cli"},
@@ -477,7 +718,7 @@ class CursorBilling:
         return min(max(self.used_percent / 100, 0), 1)
 
     def monthly_window(self) -> LimitWindow:
-        return LimitWindow("7d", "Cursor Monthly", self.fraction, self.period_end, self.fetched_at)
+        return LimitWindow("7d", "월간 한도", self.fraction, self.period_end, self.fetched_at)
 
 
 def _cursor_item(key: str) -> str | None:
@@ -549,13 +790,21 @@ def _cursor_live(token: str) -> CursorBilling | None:
     return _parse_cursor(obj) if obj else None
 
 
-def fetch_cursor_billing() -> CursorBilling | None:
+_CURSOR_LOGIN = "Cursor 앱에서 다시 로그인하세요."
+
+
+def fetch_cursor_billing() -> tuple[CursorBilling | None, str | None]:
     token = _cursor_item("cursorAuth/accessToken")
     if not token:
-        return None
-    live = _cursor_live(token)
-    if live:
-        return live
+        return None, f"Cursor 앱에 로그인돼 있지 않아요. {_CURSOR_LOGIN}"
+    live = _cursor_live(token) or _cursor_refreshed()
+    if live is None:
+        return None, f"Cursor가 저장된 로그인을 받지 않아요. {_CURSOR_LOGIN}"
+    return live, None
+
+
+def _cursor_refreshed() -> CursorBilling | None:
+    """In-memory refresh only; never written back to Cursor's database."""
     refresh = _cursor_item("cursorAuth/refreshToken")
     if not refresh:
         return None
@@ -577,5 +826,3 @@ def fetch_cursor_billing() -> CursorBilling | None:
         return None
     return _cursor_live(access)
 
-
-_ = as_int

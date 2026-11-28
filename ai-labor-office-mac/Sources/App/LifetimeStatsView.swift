@@ -91,7 +91,7 @@ struct LifetimeStatsView: View {
         }
     }
 
-    // 구독료는 소스 그룹당 하나. Claude Code와 GJC를 둘 다 연결해도 Max는 한 번이다.
+    // 구독료는 AI당 하나.
     // 기간 환산은 기록 일수/30.44다. API 추정액과 더하지 않는다.
     @ViewBuilder
     private var subscription: some View {

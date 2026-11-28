@@ -2,7 +2,7 @@
 
 오늘/주간/세션 합계, 모델별 합, 5시간 세션 블록을 여기서 계산한다.
 세션 블록은 이벤트를 시간순으로 묶어, 직전 블록 시작·마지막 이벤트와 5시간 안이면 같은 블록이다.
-한도 창은 프로바이더별로 하나만 붙인다. Claude/GPT/Grok/Cursor 외에는 로컬 최댓값 대비다.
+한도 창은 프로바이더별로 하나만 붙인다. 한도를 못 읽은 AI는 로컬 최댓값 대비다.
 """
 
 from __future__ import annotations
@@ -10,13 +10,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from .connections import SOURCE_META
-from .loaders import LimitWindowLite, UsageEvent
+from .loaders import UsageEvent
 from .models import DayUsage, LimitWindow, ModelUsage, UsageSnapshot, day_key, pretty_model_name
 from .pricing import dominant_provider
-
-
-def _to_window(lite: LimitWindowLite) -> LimitWindow:
-    return LimitWindow(lite.id, lite.label, lite.used_fraction, lite.resets_at, lite.as_of)
 
 
 # preferred_provider가 있으면 비용이 더 큰 다른 모델을 무시한다.
@@ -25,10 +21,7 @@ def aggregate(
     events: list[UsageEvent],
     now: datetime | None = None,
     *,
-    claude_limits: list[LimitWindow] | None = None,
-    gpt_limits: list[LimitWindowLite] | None = None,
-    grok_limits: list[LimitWindow] | None = None,
-    cursor_limits: list[LimitWindow] | None = None,
+    limits: dict[str, list[LimitWindow]] | None = None,
     preferred_provider: str | None = None,
 ) -> UsageSnapshot:
     now = now or datetime.now().astimezone()
@@ -97,15 +90,7 @@ def aggregate(
     session_max_tokens = max((b["tokens"] for b in history), default=0)
 
     provider = preferred_provider or dominant_provider(events)
-    quota: list[LimitWindow] = []
-    if provider == "claude":
-        quota = list(claude_limits or [])
-    elif provider == "gpt":
-        quota = [_to_window(w) for w in (gpt_limits or [])]
-    elif provider == "grok":
-        quota = list(grok_limits or [])
-    elif provider == "cursor":
-        quota = list(cursor_limits or [])
+    quota = list((limits or {}).get(provider) or [])
 
     return UsageSnapshot(
         generated_at=now,
@@ -132,4 +117,5 @@ def aggregate(
 def preferred_for(source: str | None) -> str | None:
     if not source:
         return None
-    return SOURCE_META.get(source, {}).get("fallback")
+    # 연결 키가 곧 프로바이더 키다.
+    return source if source in SOURCE_META else None

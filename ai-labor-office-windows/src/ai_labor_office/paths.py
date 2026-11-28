@@ -3,7 +3,7 @@
 Mac 앱은 `~/Library/Application Support`와 `~/.도구`를 읽는다.
 Windows에서는 같은 제품이 `%APPDATA%`, `%LOCALAPPDATA%`, `%USERPROFILE%`에 있다.
 이 파일을 macOS/Linux에서 실행하면 Unix 경로를 써서 로더를 검증할 수 있다.
-앱이 직접 쓰는 파일(연결, 스냅샷, oauth)은 `support_dir()` 한곳에만 둔다.
+앱이 직접 쓰는 파일(연결, 스냅샷, 아이콘)은 `support_dir()` 한곳에만 둔다.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def localappdata() -> Path:
 
 
 def support_dir() -> Path:
-    """App-owned storage: connections, snapshots, oauth tokens, custom icons."""
+    """App-owned storage: connections, snapshots, custom icons."""
     return appdata() / "AI Labor Office"
 
 
@@ -59,16 +59,19 @@ def claude_credentials() -> Path:
     return home() / ".claude" / ".credentials.json"
 
 
-def gjc_stats_db() -> Path:
-    return home() / ".gjc" / "stats.db"
+def claude_desktop_roots() -> list[Path]:
+    """Claude 앱 데이터 폴더. 표준 설치, LocalAppData, MSIX 가상화, 3P 모드."""
+    roots = [appdata() / "Claude", localappdata() / "Claude", localappdata() / "Claude-3p"]
+    packages = localappdata() / "Packages"
+    if packages.is_dir():
+        for package in packages.iterdir():
+            if package.name.lower().startswith("claude"):
+                roots.append(package / "LocalCache" / "Roaming" / "Claude")
+    return [root for root in dict.fromkeys(roots) if root.is_dir()]
 
 
-def gjc_sessions() -> Path:
-    return home() / ".gjc" / "agent" / "sessions"
-
-
-def gjc_agent_db() -> Path:
-    return home() / ".gjc" / "agent" / "agent.db"
+def gemini_root() -> Path:
+    return home() / ".gemini"
 
 
 def codex_sessions() -> Path:

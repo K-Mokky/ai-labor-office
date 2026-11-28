@@ -25,11 +25,6 @@ struct PopoverView: View {
     @State private var launchAtLogin = LoginItem.isEnabled
     @State private var showSettings = false
     @StateObject private var widgetSettings = WidgetSettingsStore()
-    @ObservedObject private var account = AccountAuth.shared
-    @State private var loginStarted = false
-    @State private var loginCode = ""
-    @State private var loginBusy = false
-    @State private var loginError: String?
     @State private var photoVersion = 0   // bumps to reload the custom photo preview
 
     private var unit: UnitKind { UnitKind(rawValue: unitKey) ?? .percent }
@@ -58,7 +53,6 @@ struct PopoverView: View {
                         if showSettings {
                             settingsSection
                             widgetSection
-                            accountSection
                             connectSection
                         }
                     }
@@ -224,7 +218,22 @@ struct PopoverView: View {
                              tint: tint)
                 }
             }
+            if let issue = limitIssue {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(issue).font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(.orange.opacity(0.1)))
+            }
         }
+    }
+
+    /// Why this AI's official quota is missing or stale, with the fix.
+    private var limitIssue: String? {
+        connection.flatMap { store.limitIssues[$0.source] }
     }
 
     /// Grok's weekly percent comes only from its real quota window — never the
@@ -241,7 +250,7 @@ struct PopoverView: View {
     private var sessionSub: String? {
         guard let s = snapshot else { return nil }
         if let w = s.limitWindow("5h") {
-            return "5시간 한도 · \(resetText(w.resetsAt))\(staleSuffix(w))"
+            return "\(w.label) · \(resetText(w.resetsAt))\(staleSuffix(w))"
         }
         guard let end = s.sessionEnd, end > Date() else { return "활성 세션 없음" }
         return "종료까지 \(fmtRemaining(end))"
@@ -250,8 +259,7 @@ struct PopoverView: View {
     private var weekSub: String? {
         guard let s = snapshot else { return nil }
         if let w = s.limitWindow("7d") {
-            let label = connection?.source == .cursor ? "월간 한도" : "7일 한도"
-            return "\(label) · \(resetText(w.resetsAt))\(staleSuffix(w))"
+            return "\(w.label) · \(resetText(w.resetsAt))\(staleSuffix(w))"
         }
         return "최근 7일 · 역대 최고 대비"
     }
@@ -332,7 +340,7 @@ struct PopoverView: View {
         if let w = s.limitWindow("7d") {
             return "\(resetText(w.resetsAt))\(staleSuffix(w))"
         }
-        return "Cursor에 로그인돼 있으면 갱신돼요"
+        return "한도를 읽지 못했어요"
     }
 
     private var grokWeekSub: String? {
@@ -340,7 +348,7 @@ struct PopoverView: View {
         if let w = s.limitWindow("7d") {
             return "\(resetText(w.resetsAt))\(staleSuffix(w))"
         }
-        return "grok 실행 시 갱신"
+        return "한도를 읽지 못했어요"
     }
 
     /// " · N시간 전 기준" when the window came from a stale cached report.
@@ -381,7 +389,7 @@ struct PopoverView: View {
                     }
                 }
             } else {
-                Text("grok CLI 토큰이 없어요 — grok을 한 번 실행하면 갱신돼요.")
+                Text("주간 크레딧을 읽지 못했어요.")
                     .font(.caption2).foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -487,7 +495,7 @@ struct PopoverView: View {
     private var iconPreviewProvider: ProviderKind {
         guard let c = connection else { return .generic }
         let kind = snapshot?.providerKind ?? .generic
-        return kind == .generic ? c.source.fallbackProviderKind : kind
+        return kind == .generic ? c.source.providerKind : kind
     }
 
     private func pickPhoto() {
@@ -640,95 +648,6 @@ struct PopoverView: View {
             .labelsHidden()
             .controlSize(.small)
             .frame(width: 92)
-        }
-    }
-
-    // MARK: Account link (CLI-independent quota refresh)
-
-    private var accountSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("한도 계정 연결").font(.subheadline.bold())
-            if account.isConnected {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
-                    Text("Claude 계정 연결됨 — CLI를 열지 않아도 5시간·7일 한도가 계속 갱신됩니다.")
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("해제") {
-                        account.disconnect()
-                        store.refresh()
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .buttonStyle(.borderless)
-                }
-            } else {
-                Text("5시간·7일 한도는 CLI(gjc·Claude Code)가 남긴 토큰이 살아 있는 동안만 실시간으로 읽힙니다. 계정을 직접 연결하면 CLI를 열지 않아도 항상 갱신됩니다.")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    Button(loginStarted ? "브라우저 다시 열기" : "브라우저에서 로그인") {
-                        loginError = nil
-                        account.beginLogin()
-                        loginStarted = true
-                    }
-                    .font(.caption)
-                    if loginStarted && account.awaitingCallback {
-                        ProgressView().controlSize(.small)
-                        Text("브라우저에서 로그인을 마치면 자동으로 연결됩니다.")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-                // Manual paste — only needed when the localhost callback
-                // couldn't bind (e.g. Claude Code is mid-login on the port).
-                if loginStarted && !account.awaitingCallback {
-                    HStack(spacing: 8) {
-                        TextField("코드 붙여넣기 (code#state)", text: $loginCode)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-                        if loginBusy {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Button("연결") { completeLogin() }
-                                .font(.caption)
-                                .disabled(loginCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    }
-                    Text("자동 연결 포트를 열지 못했습니다. 브라우저에 표시된 코드를 붙여넣고 '연결'을 누르세요.")
-                        .font(.caption2).foregroundStyle(.tertiary)
-                }
-                if let e = loginError ?? account.autoError {
-                    Text(e).font(.caption2).foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
-        .onChange(of: account.isConnected) { _, connected in
-            if connected {
-                loginStarted = false
-                loginCode = ""
-                store.refresh()   // pull the live 5h/7d report right away
-            }
-        }
-    }
-
-    private func completeLogin() {
-        loginBusy = true
-        loginError = nil
-        let code = loginCode
-        Task {
-            do {
-                try await account.complete(code: code)
-                loginCode = ""
-                loginStarted = false
-                store.refresh()   // pull the live 5h/7d report right away
-            } catch {
-                loginError = error.localizedDescription
-            }
-            loginBusy = false
         }
     }
 

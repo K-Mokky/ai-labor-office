@@ -8,7 +8,7 @@ import SwiftUI
 enum ProviderKind: String {
     case claude, gpt, gemini, cursor, grok, generic
 
-    /// Detects the provider from a raw provider string (gjc stats.db) or a model id.
+    /// Detects the provider from a raw provider string (e.g. "anthropic") or a model id.
     static func detect(provider: String?, model: String?) -> ProviderKind {
         let p = (provider ?? "").lowercased()
         let m = (model ?? "").lowercased()

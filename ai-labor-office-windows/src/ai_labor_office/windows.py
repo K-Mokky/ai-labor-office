@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -50,7 +49,6 @@ from .models import (
     fmt_tokens,
     local_now,
 )
-from .probes import AccountTokenStore
 from .theme import CARD, DIM, QSS
 from .widgets_ui import Heatmap, RingGauge
 
@@ -180,7 +178,6 @@ class PopoverWindow(QWidget):
             self.body_layout.addWidget(self._heatmap(snap))
             if self._settings_open:
                 self.body_layout.addWidget(self._settings(conn))
-                self.body_layout.addWidget(self._account())
                 self.body_layout.addWidget(self._widget_section())
         self.body_layout.addWidget(self._connections())
         self.body_layout.addWidget(self._footer())
@@ -200,6 +197,11 @@ class PopoverWindow(QWidget):
         row.addWidget(install)
         button.clicked.connect(lambda: self.state.open_update())
         row.addWidget(button)
+        if self.state.update_error:
+            err = QLabel(self.state.update_error)
+            err.setStyleSheet("color: #ff453a;")
+            err.setWordWrap(True)
+            row.addWidget(err)
         return frame
 
     def _summary(self, conn, snap: UsageSnapshot | None) -> QWidget:
@@ -243,6 +245,13 @@ class PopoverWindow(QWidget):
             grid.addWidget(self._stat("주간 사용량", snap.week_cost if snap else None,
                                       snap.week_tokens if snap else None, self._week_sub(conn, snap),
                                       week_fraction, tint), 1, 1)
+        issue = self.state.limit_issues.get(conn.source)
+        if issue:
+            note = QLabel(f"⚠ {issue}")
+            note.setObjectName("dim")
+            note.setWordWrap(True)
+            note.setStyleSheet("color: #ff9f0a;")
+            grid.addWidget(note, 2, 0, 1, 2)
         return wrap
 
     def _stat(self, title, cost, tokens, sub, fraction=None, tint=None) -> QWidget:
@@ -307,7 +316,7 @@ class PopoverWindow(QWidget):
             return ""
         window = snap.limit_window("5h")
         if window:
-            return f"5시간 한도 · {self._reset(window.resets_at)}{self._stale(window)}"
+            return f"{window.label} · {self._reset(window.resets_at)}{self._stale(window)}"
         if snap.session_end and snap.session_end > local_now():
             return f"종료까지 {fmt_remaining(snap.session_end)}"
         return "활성 세션 없음"
@@ -317,21 +326,20 @@ class PopoverWindow(QWidget):
             return ""
         window = snap.limit_window("7d")
         if window:
-            label = "월간 한도" if conn.source == "cursor" else "7일 한도"
-            return f"{label} · {self._reset(window.resets_at)}{self._stale(window)}"
+            return f"{window.label} · {self._reset(window.resets_at)}{self._stale(window)}"
         return "최근 7일 · 역대 최고 대비"
 
     def _grok_sub(self, snap) -> str:
         window = snap.limit_window("7d") if snap else None
         if window:
             return f"{self._reset(window.resets_at)}{self._stale(window)}"
-        return "grok 실행 시 갱신"
+        return "한도를 읽지 못했어요"
 
     def _cursor_sub(self, snap) -> str:
         window = snap.limit_window("7d") if snap else None
         if window:
             return f"{self._reset(window.resets_at)}{self._stale(window)}"
-        return "Cursor에 로그인돼 있으면 갱신돼요"
+        return "한도를 읽지 못했어요"
 
     @staticmethod
     def _reset(when) -> str:
@@ -357,7 +365,7 @@ class PopoverWindow(QWidget):
         billing = self.state.grok_billing
         products = billing.products if billing else []
         if not products:
-            col.addWidget(_muted("grok CLI 토큰이 없어요 — grok을 한 번 실행하면 갱신돼요.", dim=True))
+            col.addWidget(_muted("주간 크레딧을 읽지 못했어요.", dim=True))
             return frame
         for product in products:
             row = QHBoxLayout()
@@ -590,58 +598,6 @@ class PopoverWindow(QWidget):
     def _remove_photo(self, conn) -> None:
         IconStore.remove(conn.id)
         self.state.icon_changed()
-        self.rebuild()
-
-    def _account(self) -> QWidget:
-        frame = _card()
-        col = QVBoxLayout(frame)
-        col.setContentsMargins(12, 12, 12, 12)
-        title = QLabel("한도 계정 연결")
-        title.setObjectName("section")
-        col.addWidget(title)
-        if AccountTokenStore.load() is not None:
-            row = QHBoxLayout()
-            row.addWidget(QLabel("Claude 계정 연결됨 — CLI를 열지 않아도 5시간·7일 한도가 계속 갱신됩니다."))
-            row.addStretch(1)
-            button = QPushButton("해제")
-            button.setObjectName("danger")
-            button.clicked.connect(self._disconnect)
-            row.addWidget(button)
-            col.addLayout(row)
-            return frame
-        col.addWidget(_muted(
-            "5시간·7일 한도는 CLI(gjc·Claude Code)가 남긴 토큰이 살아 있는 동안만 실시간으로 읽힙니다. "
-            "계정을 직접 연결하면 CLI를 열지 않아도 항상 갱신됩니다.",
-            dim=True,
-        ))
-        button = QPushButton("브라우저에서 로그인")
-        button.clicked.connect(self.state.begin_login)
-        col.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
-        if self.state.login and not self.state.login.server:
-            col.addWidget(_muted("자동 연결 포트를 열지 못했습니다. 브라우저에 표시된 코드를 붙여넣으세요.", dim=True))
-            row = QHBoxLayout()
-            self._code = QLineEdit()
-            self._code.setPlaceholderText("코드 붙여넣기 (code#state)")
-            paste = QPushButton("연결")
-            paste.clicked.connect(self._paste_code)
-            row.addWidget(self._code, 1)
-            row.addWidget(paste)
-            col.addLayout(row)
-        if self.state.login_error:
-            err = QLabel(self.state.login_error)
-            err.setStyleSheet("color: #ff453a;")
-            err.setWordWrap(True)
-            col.addWidget(err)
-        return frame
-
-    def _disconnect(self) -> None:
-        AccountTokenStore.delete()
-        self.state.refresh()
-        self.rebuild()
-
-    def _paste_code(self) -> None:
-        code = self._code.text() if hasattr(self, "_code") else ""
-        self.state.complete_pasted(code)
         self.rebuild()
 
     def _connections(self) -> QWidget:

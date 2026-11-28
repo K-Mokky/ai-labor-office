@@ -11,17 +11,17 @@ from pathlib import Path
 from ai_labor_office.aggregate import aggregate
 from ai_labor_office.desktop import default_widget, normalize_config
 from ai_labor_office.jsonutil import parse_iso
+from ai_labor_office import probes
+from ai_labor_office.connections import ConnectionStore, SOURCES, unique_subscriptions
 from ai_labor_office.loaders import (
-    LimitWindowLite,
     UsageEvent,
     _codex_windows,
     _grok_build_tokens,
     _parse_codex_rollout,
 )
-from ai_labor_office.models import UsageSnapshot, fmt_cost, fmt_percent, fmt_tokens, pretty_model_name
+from ai_labor_office.models import LimitWindow, UsageSnapshot, fmt_cost, fmt_percent, fmt_tokens, pretty_model_name
 from ai_labor_office.pricing import detect_provider, estimate_cost
 from ai_labor_office.updater import is_newer, parse_version
-from ai_labor_office.agent_apps import load_copilot
 
 
 def _now() -> datetime:
@@ -72,12 +72,12 @@ class AggregateTests(unittest.TestCase):
             UsageEvent(now - timedelta(hours=10), "claude-opus-4-8", 500, 9.0, "anthropic"),
         ]
         limits = [
-            LimitWindowLite("5h", "Claude 5 Hour", 0.42, now + timedelta(hours=3), now),
+            LimitWindow("5h", "5시간 한도", 0.42, now + timedelta(hours=3), now),
         ]
-        snap = aggregate(events, now, gpt_limits=limits, preferred_provider="claude")
+        snap = aggregate(events, now, limits={"gpt": limits}, preferred_provider="claude")
         self.assertEqual(snap.session_cost, 2.0)
         self.assertIsNone(snap.limits)  # GPT windows must not attach to a Claude snapshot
-        snap = aggregate(events, now, claude_limits=[], preferred_provider="claude")
+        snap = aggregate(events, now, limits={"claude": []}, preferred_provider="claude")
         # local fallback: live block excluded from the max baseline
         self.assertAlmostEqual(snap.session_max_cost or 0, 9.0)
         self.assertAlmostEqual(snap.fraction("session") or 0, 2.0 / 9.0)
@@ -85,10 +85,10 @@ class AggregateTests(unittest.TestCase):
     def test_week_uses_provider_window(self) -> None:
         now = _now()
         events = [UsageEvent(now, "gpt-5.2", 10, 1.0, "openai")]
-        window = LimitWindowLite("7d", "GPT Weekly", 0.2, now + timedelta(days=2), now)
-        snap = aggregate(events, now, gpt_limits=[window], preferred_provider="gpt")
+        window = LimitWindow("7d", "주간 한도", 0.2, now + timedelta(days=2), now)
+        snap = aggregate(events, now, limits={"gpt": [window]}, preferred_provider="gpt")
         self.assertAlmostEqual(snap.fraction("week") or 0, 0.2)
-        self.assertEqual(snap.limits[0].label, "GPT Weekly")
+        self.assertEqual(snap.limits[0].label, "주간 한도")
 
     def test_today_is_historical_max(self) -> None:
         now = _now()
@@ -168,9 +168,7 @@ class SnapshotRoundTrip(unittest.TestCase):
             session_cost=1,
             session_max_cost=4,
         )
-        from ai_labor_office.models import LimitWindow
-
-        snap.limits = [LimitWindow("7d", "Cursor Monthly", 0.33, None, now)]
+        snap.limits = [LimitWindow("7d", "월간 한도", 0.33, None, now)]
         self.assertAlmostEqual(snap.fraction("session") or 0, 0.33)
 class WidgetConfigTests(unittest.TestCase):
     def test_normalize_keeps_valid_widgets(self) -> None:
@@ -191,33 +189,117 @@ class WidgetConfigTests(unittest.TestCase):
         self.assertTrue(made["id"])
 
 
-class AgentAppTests(unittest.TestCase):
-    def test_copilot_shutdown_delta_is_not_double_counted_here(self) -> None:
-        # 로더는 세션의 마지막 shutdown만 남긴다. 중간 스냅샷을 더하지 않는다.
-        from ai_labor_office import agent_apps
+class ConnectionTests(unittest.TestCase):
+    def test_only_supported_ais(self) -> None:
+        self.assertEqual(SOURCES, ("claude", "gpt", "gemini", "grok", "cursor"))
+        subs = unique_subscriptions(["claude", "claude", "gpt"])
+        self.assertEqual(subs, [("Claude Max", 200.0), ("ChatGPT Pro", 200.0)])
 
+    def test_store_drops_retired_sources(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "session-state" / "s1"
-            root.mkdir(parents=True)
-            (root / "events.jsonl").write_text(
-                json.dumps({
-                    "type": "session.shutdown",
-                    "timestamp": "2026-09-29T05:00:00Z",
-                    "data": {"modelMetrics": {"gpt-5": {"usage": {
-                        "inputTokens": 100, "outputTokens": 20,
-                        "cacheReadTokens": 10, "cacheWriteTokens": 0,
-                    }}}},
-                }) + "\n",
-                encoding="utf-8",
-            )
-            old = agent_apps.copilot_root
-            agent_apps.copilot_root = lambda: Path(tmp)
+            path = Path(tmp) / "connections.json"
+            path.write_text(json.dumps([
+                {"id": "a", "source": "claudeCode", "name": "Claude Code"},
+                {"id": "b", "source": "gjc", "name": "GJC"},
+                {"id": "c", "source": "gpt", "name": "GPT"},
+            ]), encoding="utf-8")
+            old = ConnectionStore.path
+            ConnectionStore.path = staticmethod(lambda: path)
             try:
-                events = load_copilot()
+                conns = ConnectionStore.load()
             finally:
-                agent_apps.copilot_root = old
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0].tokens, 120)
-        self.assertEqual(events[0].provider, "copilot")
+                ConnectionStore.path = old
+        self.assertEqual([c.source for c in conns], ["gpt"])
+
+
+class ProbeParseTests(unittest.TestCase):
+    def test_claude_usage(self) -> None:
+        windows = probes.parse_claude_usage({
+            "five_hour": {"utilization": 29.0, "resets_at": "2026-11-28T21:00:00.537947+00:00"},
+            "seven_day": {"utilization": 23.0, "resets_at": None},
+            "seven_day_opus": None,
+        })
+        self.assertEqual([(w.id, w.label) for w in windows], [("5h", "5시간 한도"), ("7d", "7일 한도")])
+        self.assertAlmostEqual(windows[0].used_fraction, 0.29)
+        self.assertEqual(windows[0].resets_at.astimezone(timezone.utc).hour, 21)
+        self.assertIsNone(windows[1].resets_at)
+
+    def test_codex_app_server(self) -> None:
+        windows = probes.parse_codex_rate_limits({
+            "primary": {"usedPercent": 42, "windowDurationMins": 300, "resetsAt": 1_795_900_000},
+            "secondary": {"usedPercent": 7, "windowDurationMins": 10080, "resetsAt": None},
+            "planType": "pro",
+        })
+        self.assertEqual([w.id for w in windows], ["5h", "7d"])
+        self.assertAlmostEqual(windows[0].used_fraction, 0.42)
+        self.assertEqual(windows[0].resets_at.timestamp(), 1_795_900_000)
+        # A monthly free-tier window has no slot.
+        self.assertEqual(probes.parse_codex_rate_limits({"primary": {"usedPercent": 5, "windowDurationMins": 43200}}), [])
+
+    def test_gemini_most_constrained_model(self) -> None:
+        window = probes.parse_gemini_buckets({"buckets": [
+            {"modelId": "gemini-2.5-pro", "remainingFraction": 0.25, "resetTime": "2026-11-29T15:00:00Z"},
+            {"modelId": "gemini-2.5-flash", "remainingFraction": 0.9, "resetTime": "2026-11-29T15:00:00Z"},
+            {"modelId": "no-fraction"},
+        ]})
+        self.assertEqual(window.id, "5h")
+        self.assertAlmostEqual(window.used_fraction, 0.75)
+        self.assertIn("Gemini CLI", window.label)
+        self.assertIsNone(probes.parse_gemini_buckets({"buckets": []}))
+
+    def test_antigravity_missing_fraction_is_spent(self) -> None:
+        windows = probes.parse_antigravity_status({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+            {"label": "Gemini 3 Pro (High)", "quotaInfo": {"remainingFraction": 0.6, "resetTime": "2026-11-29T05:00:00Z"}},
+            {"label": "Claude Sonnet 4.5", "quotaInfo": {"resetTime": "2026-11-29T05:00:00Z"}},
+            {"label": "no quota"},
+        ]}}})
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0].label, "Antigravity · Claude Sonnet 4.5")
+        self.assertAlmostEqual(windows[0].used_fraction, 1.0)
+
+    def test_gpt_falls_back_to_unexpired_log_windows(self) -> None:
+        now = datetime.now().astimezone()
+        old = probes._codex_live
+        probes._codex_live = lambda: probes.LimitReport(issue="Codex에 로그인돼 있지 않아요.")
+        probes._codex_cache = probes.ProbeCache(0, 0)
+        try:
+            report = probes.fetch_gpt_limits([
+                LimitWindow("5h", "5시간 한도", 0.3, now + timedelta(hours=1), now),
+                LimitWindow("7d", "주간 한도", 0.1, now - timedelta(hours=1), now),
+            ])
+        finally:
+            probes._codex_live = old
+        self.assertEqual([w.id for w in report.windows], ["5h"])
+        self.assertIn("로그인", report.issue)
+
+
+class ProbeCacheTests(unittest.TestCase):
+    def test_keeps_last_good_windows_stamped(self) -> None:
+        now = datetime.now().astimezone()
+        cache = probes.ProbeCache(0, 0)
+        good = LimitWindow("5h", "5시간 한도", 0.3, now + timedelta(hours=1))
+        first = cache.read(lambda: probes.LimitReport([good]))
+        self.assertIsNone(first.windows[0].as_of)
+        second = cache.read(lambda: probes.LimitReport(issue="429"))
+        self.assertEqual(second.issue, "429")
+        self.assertEqual(second.windows[0].used_fraction, 0.3)
+        self.assertIsNotNone(second.windows[0].as_of)
+
+    def test_expired_good_windows_are_dropped(self) -> None:
+        now = datetime.now().astimezone()
+        cache = probes.ProbeCache(0, 0)
+        cache.read(lambda: probes.LimitReport([LimitWindow("5h", "x", 0.1, now - timedelta(seconds=1))]))
+        report = cache.read(lambda: probes.LimitReport(issue="fail"))
+        self.assertEqual(report.windows, [])
+
+    def test_waits_between_live_reads(self) -> None:
+        cache = probes.ProbeCache(600, 600)
+        cache.read(lambda: probes.LimitReport(issue="x"))
+        calls = []
+        report = cache.read(lambda: calls.append(1) or probes.LimitReport())
+        self.assertEqual(calls, [])
+        self.assertEqual(report.issue, "x")
+
+
 if __name__ == "__main__":
     unittest.main()

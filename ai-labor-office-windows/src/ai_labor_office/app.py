@@ -2,7 +2,8 @@
 
 수집은 백그라운드 스레드에서 한다. UI 갱신은 refreshed 시그널로 메인 스레드에 돌아온다.
 로더가 실패해도 트레이는 죽지 않고 last_error에 소스 이름을 남긴다.
-로그인 창은 첫 실행에 연결이 없을 때만 연다.
+한도는 각 AI의 공식 앱·CLI 로그인으로 읽고, 못 읽은 이유는 limit_issues에 남긴다.
+연결 창은 첫 실행에 연결이 없을 때만 연다.
 """
 
 from __future__ import annotations
@@ -19,11 +20,17 @@ from .aggregate import aggregate, preferred_for
 from .autostart import is_enabled, set_enabled
 from .connections import AIConnection, ConnectionStore, IconStore, source_available
 from .icons import tray_icon
-from .loaders import SQLiteError, load_agent_apps, load_claude, load_codex, load_cursor, load_gemini, load_gjc, load_grok
+from .loaders import load_claude, load_codex, load_cursor, load_gemini, load_grok
 from .models import SnapshotIO, UsageSnapshot
 from .desktop import DesktopWidget, default_widget, normalize_config, source_title
-from .oauth_flow import LoginSession
-from .probes import AccountTokenStore, fetch_claude_limits, fetch_cursor_billing, fetch_grok_billing
+from .probes import (
+    LimitReport,
+    fetch_claude_limits,
+    fetch_cursor_billing,
+    fetch_gemini_limits,
+    fetch_gpt_limits,
+    fetch_grok_billing,
+)
 from .updater import check as check_update
 from .updater import install as install_update
 from .updater import open_release
@@ -32,7 +39,6 @@ from .windows import PopoverWindow, StatsWindow
 
 class AppState(QObject):
     refreshed = Signal()
-    login_finished = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -42,11 +48,11 @@ class AppState(QObject):
         self.combined: UsageSnapshot | None = None
         self.grok_billing = None
         self.cursor_billing = None
+        self.limit_issues: dict[str, str] = {}
         self.last_error: str | None = None
         self.last_refresh: datetime | None = None
         self.update_info: dict | None = None
-        self.login: LoginSession | None = None
-        self.login_error: str | None = None
+        self.update_error: str | None = None
         self._busy = False
         self._queued = False
 
@@ -59,65 +65,73 @@ class AppState(QObject):
         threading.Thread(target=self._refresh_worker, args=(conns,), daemon=True).start()
 
     def _refresh_worker(self, conns: list[AIConnection]) -> None:
-        # 로더 예외는 그 소스만 건너뛴다. 한 로그가 깨져도 나머지 아이콘은 갱신된다.
+        # AI마다 한 갈래: 로컬 기록을 읽고, 같은 앱·CLI 로그인으로 한도를 읽는다.
+        # CLI를 띄우는 프로브(codex app-server, claude 갱신)는 몇 초 걸려서 갈래를 병렬로 돌린다.
+        # 로더 예외는 그 AI만 건너뛴다. 한 로그가 깨져도 나머지 아이콘은 갱신된다.
         errors: list[str] = []
         by_source: dict[str, list] = {}
-        gpt_limits = []
-        wanted = {c.source for c in conns}
-        loaders = {
-            "gjc": ("gjc", load_gjc),
-            "claudeCode": ("claude", load_claude),
-            "gemini": ("gemini", load_gemini),
-            "cursor": ("cursor", load_cursor),
-            "grok": ("grok", load_grok),
-            "agentApps": ("agent", load_agent_apps),
-        }
-        for source, (label, loader) in loaders.items():
-            if source not in wanted:
-                continue
-            try:
-                by_source[source] = loader()
-            except SQLiteError as exc:
-                errors.append(f"{label}: {exc}")
-            except Exception as exc:  # a broken log must not kill the tray
-                errors.append(f"{label}: {exc}")
-        if "codex" in wanted:
-            try:
-                codex = load_codex()
-                by_source["codex"] = codex.events
-                gpt_limits = codex.limits
-            except Exception as exc:
-                errors.append(f"codex: {exc}")
+        reports: dict[str, LimitReport] = {}
+        billing: dict[str, object] = {}
+        lock = threading.Lock()
 
-        wants_claude = any(c.source in ("claudeCode", "gjc") for c in conns)
-        claude_limits = fetch_claude_limits() if wants_claude else []
-        grok_billing = fetch_grok_billing() if any(c.source == "grok" for c in conns) else None
-        grok_limits = [grok_billing.weekly_window()] if grok_billing else []
-        cursor_billing = fetch_cursor_billing() if any(c.source == "cursor" for c in conns) else None
-        cursor_limits = [cursor_billing.monthly_window()] if cursor_billing else []
+        def lane(source: str) -> None:
+            events: list = []
+            report = LimitReport()
+            error = None
+            try:
+                if source == "claude":
+                    events = load_claude()
+                    report = fetch_claude_limits()
+                elif source == "gpt":
+                    codex = load_codex()
+                    events = codex.events
+                    report = fetch_gpt_limits(codex.limits)
+                elif source == "gemini":
+                    events = load_gemini()
+                    report = fetch_gemini_limits()
+                elif source == "grok":
+                    try:
+                        events = load_grok()
+                    except Exception as exc:  # a broken log must not hide the quota
+                        error = f"grok: {exc}"
+                    grok, issue = fetch_grok_billing()
+                    report = LimitReport([grok.weekly_window()] if grok else [], issue)
+                    billing["grok"] = grok
+                elif source == "cursor":
+                    events = load_cursor()
+                    cursor, issue = fetch_cursor_billing()
+                    report = LimitReport([cursor.monthly_window()] if cursor else [], issue)
+                    billing["cursor"] = cursor
+            except Exception as exc:  # a broken log must not kill the tray
+                error = f"{source}: {exc}"
+            with lock:
+                by_source[source] = events
+                reports[source] = report
+                if error:
+                    errors.append(error)
+
+        threads = [threading.Thread(target=lane, args=(s,), daemon=True) for s in {c.source for c in conns}]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        limits = {source: report.windows for source, report in reports.items()}
         now = datetime.now().astimezone()
         snaps = {
-            c.id: aggregate(
-                by_source.get(c.source, []),
-                now,
-                claude_limits=claude_limits,
-                gpt_limits=gpt_limits,
-                grok_limits=grok_limits,
-                cursor_limits=cursor_limits,
-                preferred_provider=preferred_for(c.source),
-            )
+            c.id: aggregate(by_source.get(c.source, []), now, limits=limits,
+                            preferred_provider=preferred_for(c.source))
             for c in conns
         }
         sources = {c.source for c in conns}
         combined = aggregate(
             [event for events in by_source.values() for event in events],
             now,
-            claude_limits=claude_limits,
-            gpt_limits=gpt_limits,
-            grok_limits=grok_limits,
-            cursor_limits=cursor_limits,
+            limits=limits,
             preferred_provider=preferred_for(next(iter(sources))) if len(sources) == 1 else None,
         )
+        grok_billing = billing.get("grok")
+        cursor_billing = billing.get("cursor")
         payload = {
             "combined": None,
             "sources": {},
@@ -132,6 +146,7 @@ class AppState(QObject):
         self.combined = combined
         self.grok_billing = grok_billing
         self.cursor_billing = cursor_billing
+        self.limit_issues = {source: r.issue for source, r in reports.items() if r.issue}
         self.last_error = " / ".join(errors) or None
         self.last_refresh = now
         self._busy = False
@@ -216,34 +231,6 @@ class AppState(QObject):
     def set_autostart(self, on: bool) -> None:
         set_enabled(on)
 
-    def begin_login(self) -> None:
-        self.login_error = None
-        session = LoginSession()
-        self.login = session
-        session.start()
-        session.open_browser()
-        threading.Thread(target=self._wait_login, args=(session,), daemon=True).start()
-        self.refreshed.emit()
-
-    def _wait_login(self, session: LoginSession) -> None:
-        session.done.wait(timeout=600)
-        if session.error:
-            self.login_error = session.error
-        elif AccountTokenStore.load() is not None:
-            self.login = None
-            self.refresh()
-        self.login_finished.emit()
-
-    def complete_pasted(self, raw: str) -> None:
-        if self.login is None:
-            self.login_error = "먼저 '브라우저에서 로그인'을 눌러주세요"
-            return
-        error = self.login.complete_pasted(raw)
-        self.login_error = error
-        if error is None:
-            self.login = None
-            self.refresh()
-
     def check_updates(self) -> None:
         def work() -> None:
             self.update_info = check_update(__version__)
@@ -259,7 +246,7 @@ class AppState(QObject):
         if not self.update_info:
             return "확인할 업데이트가 없습니다"
         error = install_update(self.update_info)
-        self.login_error = error
+        self.update_error = error
         self.refreshed.emit()
         return error
 
@@ -275,7 +262,6 @@ class TrayApp:
         self.icons: dict[str, QSystemTrayIcon] = {}
         self.widgets: dict[str, DesktopWidget] = {}
         self.state.refreshed.connect(self._on_refresh)
-        self.state.login_finished.connect(self.popover.rebuild)
         self.popover.quit_requested.connect(self.qt.quit)
         self.popover.open_stats.connect(lambda cid, combined: self.stats.show_for(cid or None, combined))
         self.timer = QTimer()

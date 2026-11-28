@@ -1,15 +1,15 @@
 # AI 노동청 (Windows)
 
-내 AI가 노동착취를 얼마나 당했는지 확인할 수 있는 앱의 Windows 버전. Claude(GJC·Claude Code)·GPT(Codex CLI)·Gemini(Gemini CLI)·Cursor·Grok 사용량을 트레이 아이콘으로 보여줍니다.
+내 AI가 노동착취를 얼마나 당했는지 확인할 수 있는 앱의 Windows 버전. Claude·GPT·Gemini(Antigravity)·Grok·Cursor의 사용량과 한도를 트레이 아이콘으로 보여줍니다. 모두 각 AI의 공식 앱·CLI가 남긴 기록과 로그인에서만 읽습니다.
 
 macOS 원본(`ai-labor-office/`)은 이 폴더와 별개입니다. 이쪽만 수정합니다.
 
 ## 기능
 
-- **AI 연결**: 첫 실행 시 연결 창이 열립니다. 감지된 소스를 연결하면 트레이 아이콘이 하나씩 생깁니다.
+- **AI 연결**: 첫 실행 시 연결 창이 열립니다. 감지된 AI를 연결하면 트레이 아이콘이 하나씩 생깁니다. 연결 하나가 AI 하나입니다.
 - **트레이**: 아이콘은 사용률만큼 아래에서 위로 채워집니다. 우클릭은 전체 통계·새로고침·종료, 좌클릭은 해당 AI의 통계 창입니다.
-- **사용률(%)**: 세션·주간은 프로바이더 한도를 그대로 씁니다. Claude는 Anthropic 5시간·7일, Codex는 ChatGPT 5시간·주간, Grok은 SuperGrok 주간 크레딧, Cursor는 결제 주기 포함 사용량입니다. 한도를 읽지 못하면(Gemini) 역대 최대 대비로 돌아갑니다. 오늘은 항상 최고 일간 대비입니다.
-- **한도 계정 연결**: `127.0.0.1:54545`로 Claude OAuth 콜백을 받아, CLI를 열지 않아도 5시간·7일 한도를 갱신합니다. 포트가 막혀 있으면 코드 붙여넣기로 폴백합니다.
+- **사용률(%)**: 세션·주간은 프로바이더 한도를 그대로 씁니다. Claude는 5시간·7일, GPT는 5시간·주간, Gemini는 가장 많이 쓴 모델의 할당량, Grok은 주간 크레딧, Cursor는 결제 주기 포함 사용량입니다. 한도를 읽지 못하면 역대 최대 대비로 돌아가고, 이유와 해결 방법(예: `claude auth login`)을 보여 줍니다. 오늘은 항상 최고 일간 대비입니다.
+- **로그인 유지**: Claude Code 토큰이 만료되면 `claude -p /usage`(로컬 명령, 비용 0)를 15분에 한 번까지 실행해 CLI가 스스로 갱신하게 합니다. 앱은 따로 로그인하거나 토큰을 저장하지 않습니다.
 - **로그인 시 자동 실행**: 설정에서 켜면 현재 사용자 Startup 폴더에 바로가기를 만듭니다.
 - **전체 통계**: 우클릭 → 전체 통계. 연결이 여러 개면 합산도 볼 수 있습니다.
 
@@ -18,19 +18,15 @@ macOS 원본(`ai-labor-office/`)은 이 폴더와 별개입니다. 이쪽만 수
 
 ## 데이터 소스
 
-| 소스 | Windows 경로 |
-|---|---|
-| GJC | `%USERPROFILE%\.gjc\stats.db`, `%USERPROFILE%\.gjc\agent\sessions` |
-| Claude Code | `%USERPROFILE%\.claude\projects\**\*.jsonl`, `%USERPROFILE%\.claude\.credentials.json` |
-| Codex CLI | `%USERPROFILE%\.codex\sessions\**\*.jsonl` |
-| Gemini CLI | `%USERPROFILE%\.gemini\tmp\*\chats\session-*.json` |
-| Cursor | `%APPDATA%\Cursor\User\globalStorage\state.vscdb`, `%USERPROFILE%\.cursor\projects\<id>\agent-transcripts` |
-| Grok | `%USERPROFILE%\.grok\grok.db`, `logs\unified.jsonl`, `sessions` |
-| Claude 한도 | 자체 `oauth.json` → `%USERPROFILE%\.gjc\agent\agent.db` → `%USERPROFILE%\.claude\.credentials.json` |
-| Grok 한도 | `%USERPROFILE%\.grok\auth.json` (만료 시 OIDC 갱신 후 다시 기록) |
-| Cursor 한도 | Cursor `state.vscdb`의 access token. 401이면 메모리에서만 리프레시하고 DB에는 쓰지 않습니다 |
+| AI | 사용량 | 한도 |
+|---|---|---|
+| Claude | `%USERPROFILE%\.claude\projects\**\*.jsonl`, Claude 앱 데이터 폴더의 Code 세션 로그 | `%USERPROFILE%\.claude\.credentials.json` 로그인으로 5시간·7일 사용률 |
+| GPT | `%USERPROFILE%\.codex\sessions\**\*.jsonl` | `codex app-server`의 `account/rateLimits/read`, 실패하면 세션 로그의 마지막 값 |
+| Gemini | `%USERPROFILE%\.gemini\tmp\*\chats\session-*.json` | 실행 중인 Antigravity 언어 서버, 그다음 `%USERPROFILE%\.gemini\oauth_creds.json`으로 Code Assist 할당량 |
+| Grok | `%USERPROFILE%\.grok\grok.db`, `logs\unified.jsonl`, `sessions` | `%USERPROFILE%\.grok\auth.json` (만료 시 OIDC 갱신 후 다시 기록) |
+| Cursor | `%APPDATA%\Cursor\User\globalStorage\state.vscdb`, `%USERPROFILE%\.cursor\projects\<id>\agent-transcripts` | `state.vscdb`의 access token. 401이면 메모리에서만 리프레시하고 DB에는 쓰지 않음 |
 
-집계 결과는 `%APPDATA%\AI Labor Office\`에 저장합니다 (`connections.json`, `snapshot.json`, `oauth.json`, `icons\`).
+집계 결과는 `%APPDATA%\AI Labor Office\`에 저장합니다 (`connections.json`, `snapshot.json`, `icons\`).
 
 macOS 키체인(`security find-generic-password`)은 Windows에 없습니다. Claude Code가 파일로 남긴 `.credentials.json`만 읽습니다.
 
