@@ -113,6 +113,42 @@ struct PopoverView: View {
         }
     }
 
+    /// The settings row answers the 업데이트 확인 click in place: the banner at
+    /// the top of the scroll view is out of sight while settings are open, so
+    /// a found release used to look like the button did nothing.
+    private var updateRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("버전 v\(Updater.currentVersionText)")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                switch updater.phase {
+                case .checking:
+                    ProgressView().controlSize(.small)
+                    Text("확인 중…").font(.caption2).foregroundStyle(.secondary)
+                case .available(let r):
+                    Text("새 버전 \(r.tag)").font(.caption2.bold()).foregroundStyle(.tint)
+                    Button("업데이트") { updater.install(r) }.font(.caption)
+                case .downloading(let r):
+                    ProgressView().controlSize(.small)
+                    Text("\(r.tag) 다운로드 중…").font(.caption2).foregroundStyle(.secondary)
+                case .installing(let r):
+                    ProgressView().controlSize(.small)
+                    Text("\(r.tag) 설치 중…").font(.caption2).foregroundStyle(.secondary)
+                case .upToDate:
+                    Text("최신 버전").font(.caption2).foregroundStyle(.secondary)
+                    Button("업데이트 확인") { updater.check() }.font(.caption)
+                default:
+                    Button("업데이트 확인") { updater.check() }.font(.caption)
+                }
+            }
+            if case .failed(let msg) = updater.phase {
+                Text(msg).font(.caption2).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     // MARK: Header
 
     private var header: some View {
@@ -569,19 +605,7 @@ struct PopoverView: View {
             .pickerStyle(.menu)
             .font(.caption)
             Divider()
-            HStack {
-                Text("버전 v\(Updater.currentVersionText)")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                if updater.phase == .checking {
-                    ProgressView().controlSize(.small)
-                } else {
-                    if updater.phase == .upToDate {
-                        Text("최신 버전").font(.caption2).foregroundStyle(.secondary)
-                    }
-                    Button("업데이트 확인") { updater.check() }.font(.caption)
-                }
-            }
+            updateRow
             Toggle("컴퓨터를 켤 때 자동으로 실행", isOn: $launchAtLogin)
                 .font(.caption)
                 .onChange(of: launchAtLogin) { _, on in
@@ -590,7 +614,7 @@ struct PopoverView: View {
                 }
             Toggle("새 버전이 있으면 자동으로 설치", isOn: $autoUpdate)
                 .font(.caption)
-            Text("메뉴바 아이콘은 채움 기준 지표의 사용률만큼 아래에서 위로 채워집니다. 세션·주간은 프로바이더가 실제 적용하는 한도 기준입니다(100% = 한도 소진) — Claude는 Anthropic 5시간·7일 한도, Codex는 ChatGPT 플랜의 5시간·주간 한도, Grok은 SuperGrok 주간 크레딧(세션 한도는 없음, 로컬 $ 추정과는 별개). 한도를 읽지 못하면(예: Gemini) 역대 최대 기록 대비로 표시하고, 오늘은 항상 최고 일간 대비입니다.")
+            Text("메뉴바 아이콘은 채움 기준 지표의 사용률만큼 아래에서 위로 채워집니다. 세션·주간은 각 AI의 공식 앱·CLI 로그인으로 읽은 한도 기준입니다(100% = 한도 소진) — Claude는 5시간·7일, GPT는 5시간·주간, Gemini는 가장 많이 쓴 모델의 할당량, Grok은 주간 크레딧, Cursor는 결제 주기 사용량. 한도를 읽지 못하면 역대 최대 기록 대비로 표시하고, 오늘은 항상 최고 일간 대비입니다.")
                 .font(.caption2).foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
