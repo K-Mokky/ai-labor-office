@@ -2,7 +2,7 @@
 
 내 AI가 노동착취를 얼마나 당했는지 확인하는 앱입니다. Claude, GPT, Gemini(Antigravity), Grok, Cursor 다섯 AI의 사용량과 한도를 한곳에서 봅니다. 모두 각 AI의 공식 앱·CLI가 남긴 기록과 로그인에서만 읽습니다.
 
-현재 버전은 **0.0.2**입니다. Mac plist와 Windows `__version__`이 같은 번호를 씁니다.
+현재 버전은 **3.0**입니다. Mac plist와 Windows `__version__`이 같은 번호를 씁니다.
 
 | | macOS | Windows |
 |---|---|---|
