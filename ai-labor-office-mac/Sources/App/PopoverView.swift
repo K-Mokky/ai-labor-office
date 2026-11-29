@@ -25,6 +25,7 @@ struct PopoverView: View {
     @State private var launchAtLogin = LoginItem.isEnabled
     @State private var showSettings = false
     @StateObject private var widgetSettings = WidgetSettingsStore()
+    @ObservedObject private var claudeLogin = ClaudeLogin.shared
     @State private var photoVersion = 0   // bumps to reload the custom photo preview
 
     private var unit: UnitKind { UnitKind(rawValue: unitKey) ?? .percent }
@@ -63,6 +64,7 @@ struct PopoverView: View {
         }
         .frame(width: 384)
         .frame(maxHeight: 680)
+        .onAppear { claudeLogin.onSuccess = { [store] in store.refresh() } }
     }
 
     // MARK: Update banner
@@ -255,14 +257,19 @@ struct PopoverView: View {
                 }
             }
             if let issue = limitIssue {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text(issue).font(.caption2).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(issue).font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    if connection?.source == .claude { ClaudeLoginControls(login: claudeLogin) }
                 }
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: 8).fill(.orange.opacity(0.1)))
+            } else if connection?.source == .claude, claudeLogin.phase != .idle {
+                ClaudeLoginControls(login: claudeLogin)
             }
         }
     }
@@ -759,6 +766,55 @@ private struct ConnectRow: View {
 }
 
 // MARK: - Components
+
+/// Login button for the Claude Code CLI login, with the paste-code fallback.
+struct ClaudeLoginControls: View {
+    @ObservedObject var login: ClaudeLogin
+    @State private var code = ""
+
+    var body: some View {
+        switch login.phase {
+        case .idle, .failed:
+            VStack(alignment: .leading, spacing: 4) {
+                if case .failed(let msg) = login.phase {
+                    Text(msg).font(.caption2).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button("Claude 로그인") { login.start() }.font(.caption)
+            }
+        case .waiting(let manualURL):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("브라우저에서 로그인을 마치면 자동으로 연결돼요.").font(.caption2)
+                    Spacer(minLength: 0)
+                    Button("취소") { login.cancel() }.font(.caption)
+                }
+                if let manualURL {
+                    HStack(spacing: 6) {
+                        Text("브라우저가 안 열렸거나 코드가 보이면").font(.caption2).foregroundStyle(.secondary)
+                        Link("로그인 페이지 열기", destination: manualURL).font(.caption2)
+                    }
+                    HStack(spacing: 6) {
+                        TextField("코드 붙여넣기", text: $code)
+                            .textFieldStyle(.roundedBorder).font(.caption)
+                            .onSubmit { send() }
+                        Button("확인") { send() }.font(.caption)
+                            .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+            }
+        case .succeeded:
+            Label("Claude에 로그인했어요. 한도를 다시 읽는 중이에요.", systemImage: "checkmark.circle.fill")
+                .font(.caption2).foregroundStyle(.green)
+        }
+    }
+
+    private func send() {
+        login.submit(code: code)
+        code = ""
+    }
+}
 
 private struct StatCard: View {
     let title: String

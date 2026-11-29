@@ -24,6 +24,7 @@ from .loaders import load_claude, load_codex, load_cursor, load_gemini, load_gro
 from .models import SnapshotIO, UsageSnapshot
 from .desktop import DesktopWidget, default_widget, normalize_config, source_title
 from .probes import (
+    ClaudeLogin,
     LimitReport,
     fetch_claude_limits,
     fetch_cursor_billing,
@@ -53,6 +54,7 @@ class AppState(QObject):
         self.last_refresh: datetime | None = None
         self.update_info: dict | None = None
         self.update_error: str | None = None
+        self.claude_login = ClaudeLogin(self._login_changed)
         self._busy = False
         self._queued = False
 
@@ -230,6 +232,12 @@ class AppState(QObject):
 
     def set_autostart(self, on: bool) -> None:
         set_enabled(on)
+
+    def _login_changed(self) -> None:
+        # Called from the login watcher thread; the signal hops back to the UI thread.
+        if self.claude_login.state == "succeeded":
+            self.refresh()
+        self.refreshed.emit()
 
     def check_updates(self) -> None:
         def work() -> None:

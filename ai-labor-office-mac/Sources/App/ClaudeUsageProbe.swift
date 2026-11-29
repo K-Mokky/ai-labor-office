@@ -15,11 +15,12 @@ import Foundation
 enum ClaudeUsageProbe {
     private static let endpoint = URL(string: "https://api.anthropic.com/api/oauth/usage")!
     private static let betaHeader = "oauth-2025-04-20"
-    private static let loginHint = "터미널에서 claude auth login 을 실행하세요."
+    private static let loginHint = "아래 로그인 버튼을 누르거나 터미널에서 claude auth login 을 실행하세요."
 
     /// Last time the CLI was asked to renew; a dead refresh token must not
     /// make every 60s refresh spawn the CLI again.
     private static var lastRenewal: Date?
+    private static let renewalLock = NSLock()
     private static let renewalInterval: TimeInterval = 15 * 60
 
     /// The endpoint rate-limits bursts per account (other clients poll it
@@ -27,6 +28,14 @@ enum ClaudeUsageProbe {
     private static let cache = ProbeCache(interval: 180, backoff: 180)
 
     static func fetch() -> LimitReport { cache.read(fetchLive) }
+
+    /// Called after `claude auth login` succeeds: read the new login now.
+    static func loginChanged() {
+        cache.expire()
+        renewalLock.lock()
+        lastRenewal = nil
+        renewalLock.unlock()
+    }
 
     private static func fetchLive() -> LimitReport {
         var creds = Credentials.read()
@@ -74,15 +83,16 @@ enum ClaudeUsageProbe {
         var accessToken: String
         var expiresAt: Date
 
-        /// Five minutes of slack so a token never expires mid-request.
-        var isFresh: Bool { expiresAt.timeIntervalSinceNow > 300 }
+        /// An emptied token (a failed refresh leaves `""` with `expiresAt` 0)
+        /// counts as expired. Five minutes of slack so a token never expires mid-request.
+        var isFresh: Bool { !accessToken.isEmpty && expiresAt.timeIntervalSinceNow > 300 }
 
         static func read() -> Credentials? {
             for raw in [keychain(), file()] {
                 guard let raw,
                       let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
                       let oauth = obj["claudeAiOauth"] as? [String: Any],
-                      let token = oauth["accessToken"] as? String, !token.isEmpty,
+                      let token = oauth["accessToken"] as? String,
                       let expires = ProbeHTTP.number(oauth["expiresAt"])
                 else { continue }
                 return Credentials(accessToken: token,
@@ -111,9 +121,14 @@ enum ClaudeUsageProbe {
     /// Lets the Claude CLI renew its own login. True when it ran (the caller
     /// re-reads the credentials to see whether renewal worked).
     private static func renewViaCLI() -> Bool {
-        if let last = lastRenewal, Date().timeIntervalSince(last) < renewalInterval { return false }
-        guard let claude = CLILocator.path(for: "claude") else { return false }
+        renewalLock.lock()
+        if let last = lastRenewal, Date().timeIntervalSince(last) < renewalInterval {
+            renewalLock.unlock()
+            return false
+        }
         lastRenewal = Date()
+        renewalLock.unlock()
+        guard let claude = CLILocator.path(for: "claude") else { return false }
         let r = CLIRunner.run(claude, ["-p", "/usage", "--output-format", "json",
                                        "--no-session-persistence", "--strict-mcp-config"],
                               timeout: 60)

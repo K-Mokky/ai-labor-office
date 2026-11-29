@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -252,7 +253,51 @@ class PopoverWindow(QWidget):
             note.setWordWrap(True)
             note.setStyleSheet("color: #ff9f0a;")
             grid.addWidget(note, 2, 0, 1, 2)
+        login = self.state.claude_login
+        if conn.source == "claude" and (issue or login.state != "idle"):
+            grid.addWidget(self._claude_login(login), 3, 0, 1, 2)
         return wrap
+
+    def _claude_login(self, login) -> QWidget:
+        box = QWidget()
+        col = QVBoxLayout(box)
+        col.setContentsMargins(0, 0, 0, 0)
+        if login.state == "waiting":
+            row = QHBoxLayout()
+            row.addWidget(_muted("브라우저에서 로그인을 마치면 자동으로 연결돼요.", dim=True), 1)
+            cancel = QPushButton("취소")
+            cancel.clicked.connect(login.cancel)
+            row.addWidget(cancel)
+            col.addLayout(row)
+            if login.manual_url:
+                link = QLabel(f'브라우저가 안 열렸거나 코드가 보이면 <a href="{login.manual_url}">로그인 페이지 열기</a>')
+                link.setOpenExternalLinks(True)
+                link.setObjectName("dim")
+                col.addWidget(link)
+                row = QHBoxLayout()
+                field = QLineEdit()
+                field.setPlaceholderText("코드 붙여넣기")
+                ok = QPushButton("확인")
+                send = lambda: (login.submit(field.text()), field.clear())
+                field.returnPressed.connect(send)
+                ok.clicked.connect(send)
+                row.addWidget(field, 1)
+                row.addWidget(ok)
+                col.addLayout(row)
+        elif login.state == "succeeded":
+            done = QLabel("Claude에 로그인했어요. 한도를 다시 읽는 중이에요.")
+            done.setStyleSheet("color: #30d158;")
+            col.addWidget(done)
+        else:
+            if login.state == "failed" and login.error:
+                err = QLabel(login.error)
+                err.setStyleSheet("color: #ff453a;")
+                err.setWordWrap(True)
+                col.addWidget(err)
+            button = QPushButton("Claude 로그인")
+            button.clicked.connect(lambda: (login.start(), self.rebuild()))
+            col.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+        return box
 
     def _stat(self, title, cost, tokens, sub, fraction=None, tint=None) -> QWidget:
         frame = _card()

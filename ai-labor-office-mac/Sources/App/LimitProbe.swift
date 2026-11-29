@@ -24,13 +24,23 @@ final class ProbeCache {
     private var good: (windows: [LimitWindow], at: Date)?
     private var nextLive = Date.distantPast
     private var issue: String?
+    private let lock = NSLock()
 
     init(interval: TimeInterval, backoff: TimeInterval) {
         self.interval = interval
         self.backoff = backoff
     }
 
+    /// Makes the next read go live, e.g. right after the user logs in again.
+    func expire() {
+        lock.lock()
+        defer { lock.unlock() }
+        nextLive = .distantPast
+    }
+
     func read(_ live: () -> LimitReport) -> LimitReport {
+        lock.lock()
+        defer { lock.unlock() }
         let now = Date()
         if now < nextLive {
             return LimitReport(windows: good.map { stamped($0, now: now) } ?? [], issue: issue)

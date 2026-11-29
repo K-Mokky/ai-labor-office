@@ -273,6 +273,31 @@ class ProbeParseTests(unittest.TestCase):
         self.assertIn("로그인", report.issue)
 
 
+class ClaudeLoginTests(unittest.TestCase):
+    OUTPUT = (
+        "Opening browser to sign in\u2026\n"
+        "If the browser didn't open, visit: \x1b]8;;https://claude.com/cai/oauth/authorize?code=true&state=s\x1b\\"
+        "https://claude.com/cai/oauth/authorize?code=true&state=s\x1b]8;;\x1b\\\n"
+        "Paste code here if prompted > Login failed: Request failed with status code 400\n"
+    )
+
+    def test_manual_url_and_failure(self) -> None:
+        self.assertEqual(probes.manual_login_url(self.OUTPUT), "https://claude.com/cai/oauth/authorize?code=true&state=s")
+        message = probes.login_failure(self.OUTPUT)
+        self.assertIn("Login failed: Request failed with status code 400", message)
+        self.assertIn("코드가 맞는지", message)
+
+    def test_emptied_token_reads_as_expired(self) -> None:
+        old_creds, old_find = probes._claude_credentials, probes.find_cli
+        probes._claude_credentials = lambda: ("", 0.0)
+        probes.find_cli = lambda name: None  # no CLI renewal in tests
+        try:
+            report = probes._claude_live()
+        finally:
+            probes._claude_credentials, probes.find_cli = old_creds, old_find
+        self.assertIn("만료", report.issue)
+
+
 class ProbeCacheTests(unittest.TestCase):
     def test_keeps_last_good_windows_stamped(self) -> None:
         now = datetime.now().astimezone()
@@ -299,6 +324,9 @@ class ProbeCacheTests(unittest.TestCase):
         report = cache.read(lambda: calls.append(1) or probes.LimitReport())
         self.assertEqual(calls, [])
         self.assertEqual(report.issue, "x")
+        cache.expire()  # after a new login the next read is live
+        cache.read(lambda: calls.append(1) or probes.LimitReport())
+        self.assertEqual(calls, [1])
 
 
 if __name__ == "__main__":

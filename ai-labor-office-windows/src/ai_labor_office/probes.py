@@ -122,6 +122,11 @@ class ProbeCache:
             kept = self._stamped(now)
             return LimitReport(kept, report.issue) if kept else report
 
+    def expire(self) -> None:
+        """Makes the next read go live, e.g. right after the user logs in again."""
+        with self._lock:
+            self._next_live = 0.0
+
 
 # --- official CLIs ------------------------------------------------------------
 
@@ -212,7 +217,7 @@ def converse_cli(args: list[str], requests: list[dict], timeout: float, match) -
 
 # --- Claude quota ----------------------------------------------------------
 
-_CLAUDE_LOGIN = "터미널에서 claude auth login 을 실행하세요."
+_CLAUDE_LOGIN = "아래 로그인 버튼을 누르거나 터미널에서 claude auth login 을 실행하세요."
 _claude_cache = ProbeCache(180, 180)
 _claude_last_renewal = 0.0
 
@@ -237,7 +242,7 @@ def _claude_credentials() -> tuple[str, float] | None:
             continue
         token = oauth.get("accessToken")
         expires = as_float(oauth.get("expiresAt"))
-        if isinstance(token, str) and token and expires is not None:
+        if isinstance(token, str) and expires is not None:  # "" = refresh failed: expired
             return token, expires / 1000
     return None
 
@@ -291,6 +296,121 @@ def _claude_live() -> LimitReport:
 
 def fetch_claude_limits() -> LimitReport:
     return _claude_cache.read(_claude_live)
+
+
+def claude_login_changed() -> None:
+    global _claude_last_renewal
+    _claude_cache.expire()
+    _claude_last_renewal = 0.0
+
+
+_ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[@-~]")
+
+
+class ClaudeLogin:
+    """Runs `claude auth login`: the CLI opens the browser and takes the login on
+    a localhost callback; if the browser can't reach it, the CLI waits for a
+    pasted code on stdin. The app never handles the OAuth tokens itself."""
+
+    TIMEOUT = 10 * 60
+
+    def __init__(self, on_change) -> None:
+        self.on_change = on_change
+        self.state = "idle"  # idle | waiting | failed | succeeded
+        self.manual_url: str | None = None
+        self.error: str | None = None
+        self._proc: subprocess.Popen | None = None
+        self._stopped = False
+
+    @property
+    def running(self) -> bool:
+        return self.state == "waiting"
+
+    def start(self) -> None:
+        if self._proc is not None:
+            return
+        claude = find_cli("claude")
+        if not claude:
+            self._set("failed", error="Claude Code CLI를 찾지 못했어요. 설치한 뒤 다시 눌러 주세요.")
+            return
+        try:
+            self._proc = subprocess.Popen(
+                [claude, "auth", "login", "--claudeai"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cwd=tempfile.gettempdir(), creationflags=_NO_WINDOW,
+            )
+        except OSError as exc:
+            self._set("failed", error=f"claude auth login 을 실행하지 못했어요: {exc}")
+            return
+        self._stopped = False
+        self.manual_url = None
+        self._set("waiting")
+        threading.Thread(target=self._watch, args=(self._proc,), daemon=True).start()
+        threading.Timer(self.TIMEOUT, self._expire, args=(self._proc,)).start()
+
+    def submit(self, code: str) -> None:
+        code = code.strip()
+        proc = self._proc
+        if not code or proc is None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write((code + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        except OSError:
+            pass
+
+    def cancel(self) -> None:
+        self._stopped = True
+        if self._proc is not None:
+            self._proc.terminate()
+
+    def _expire(self, proc) -> None:
+        if self._proc is proc:
+            self.cancel()
+
+    def _watch(self, proc: subprocess.Popen) -> None:
+        output = ""
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(1)
+            if not chunk:
+                break
+            output += chunk.decode("utf-8", "replace")
+            if self.manual_url is None:
+                url = manual_login_url(output)
+                if url:
+                    self.manual_url = url
+                    self.on_change()
+        code = proc.wait()
+        self._proc = None
+        if code == 0:
+            claude_login_changed()
+            self._set("succeeded")
+        elif self._stopped:
+            self._set("idle")
+        else:
+            self._set("failed", error=login_failure(output))
+
+    def _set(self, state: str, error: str | None = None) -> None:
+        self.state = state
+        self.error = error
+        self.on_change()
+
+
+def manual_login_url(output: str) -> str | None:
+    text = _ANSI.sub("", output)
+    match = re.search(r"visit:\s*(https://\S+)", text)
+    return match.group(1) if match else None
+
+
+def login_failure(output: str) -> str:
+    # The error follows the prompt on the same line: "Paste code here if prompted > Login failed: …".
+    lines = [line.split("> ")[-1].strip() for line in _ANSI.sub("", output).splitlines()]
+    lines = [line for line in lines if line and "http" not in line and not line.startswith("Paste code")]
+    message = "로그인하지 못했어요" + (f": {lines[-1]}." if lines else ".")
+    if "status code 400" in output:
+        message += " 코드가 맞는지 확인하고 다시 눌러 주세요."
+    return message
 
 
 # --- GPT quota (Codex CLI) ---------------------------------------------------
