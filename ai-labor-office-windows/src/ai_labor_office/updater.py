@@ -85,18 +85,11 @@ def install(info: dict) -> str | None:
     if len(blob) < 100_000:
         return "받은 파일이 너무 작습니다"
     current = Path(sys.executable)
-    dest = current.with_name(current.stem + ".new.exe")
+    dest = installer_path(current, str(info.get("version") or "new"))
     helper = Path(tempfile.gettempdir()) / "ai-labor-office-update.cmd"
     try:
         dest.write_bytes(blob)
-        helper.write_text(
-            "@echo off\r\n"
-            "ping -n 3 127.0.0.1 >nul\r\n"
-            f'move /Y "{dest}" "{current}"\r\n'
-            f'start "" "{current}"\r\n'
-            'del "%~f0"\r\n',
-            encoding="utf-8",
-        )
+        helper.write_text(helper_script(dest, current), encoding="utf-8")
     except OSError as exc:
         return f"업데이트 파일을 쓰지 못했습니다: {exc}"
     subprocess.Popen(
@@ -107,6 +100,32 @@ def install(info: dict) -> str | None:
         close_fds=True,
     )
     os._exit(0)
+
+
+def installer_path(current: Path, version: str) -> Path:
+    """업데이트에 쓸 exe. 버전마다 이름이 달라서 그 버전 파일만 다룬다."""
+    return current.with_name(f"{current.stem}-{version}.update.exe")
+
+
+def helper_script(dest: Path, current: Path) -> str:
+    """앱 종료를 기다려 설치 파일을 실행 파일 자리로 옮긴다.
+
+    move는 설치 파일을 소비하므로, 교체가 끝나면 이 버전의 설치 파일만 사라진다.
+    이전 exe가 아직 잠겨 있으면 최대 약 30초 동안 다시 시도한다. 끝내 실패하면
+    업데이트가 끝난 게 아니므로 설치 파일을 두고 기존 앱을 다시 띄운다.
+    """
+    return (
+        "@echo off\r\n"
+        "set tries=0\r\n"
+        ":retry\r\n"
+        "ping -n 3 127.0.0.1 >nul\r\n"
+        f'move /Y "{dest}" "{current}" >nul 2>&1 && goto launch\r\n'
+        "set /a tries+=1\r\n"
+        "if %tries% lss 15 goto retry\r\n"
+        ":launch\r\n"
+        f'start "" "{current}"\r\n'
+        'del "%~f0"\r\n'
+    )
 
 
 def open_release(info: dict) -> None:

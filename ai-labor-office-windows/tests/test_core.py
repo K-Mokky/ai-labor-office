@@ -6,7 +6,7 @@ import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from ai_labor_office.aggregate import aggregate
 from ai_labor_office.desktop import default_widget, normalize_config
@@ -21,7 +21,7 @@ from ai_labor_office.loaders import (
 )
 from ai_labor_office.models import LimitWindow, UsageSnapshot, fmt_cost, fmt_percent, fmt_tokens, pretty_model_name
 from ai_labor_office.pricing import detect_provider, estimate_cost
-from ai_labor_office.updater import is_newer, parse_version
+from ai_labor_office.updater import helper_script, installer_path, is_newer, parse_version
 
 
 def _now() -> datetime:
@@ -51,6 +51,18 @@ class FormatTests(unittest.TestCase):
         self.assertIsNone(parse_version("v2.9-beta"))
         self.assertTrue(is_newer([2, 10], [2, 9]))
         self.assertFalse(is_newer([2, 9], [2, 9, 1]))
+
+    def test_update_helper_moves_only_that_versions_installer(self) -> None:
+        current = PureWindowsPath(r"C:\Apps\AILaborOffice.exe")
+        dest = installer_path(current, "5.7")
+        self.assertEqual(dest, current.with_name("AILaborOffice-5.7.update.exe"))
+        script = helper_script(dest, current)
+        # 교체는 move라서 성공하면 5.7 설치 파일이 사라진다. 다른 파일 삭제는 없다.
+        self.assertIn(f'move /Y "{dest}" "{current}" >nul 2>&1 && goto launch', script)
+        self.assertNotIn("*", script)
+        deletes = [line for line in script.split("\r\n") if line.startswith("del ")]
+        self.assertEqual(deletes, ['del "%~f0"'])
+        self.assertIn("if %tries% lss 15 goto retry", script)
 
 
 class PricingTests(unittest.TestCase):

@@ -68,6 +68,10 @@ final class Updater: ObservableObject {
     /// itself over and over. Installing each tag at most once breaks that loop.
     private var autoInstalledTags: Set<String> = []
 
+    init() {
+        Self.removeCompletedInstaller()
+    }
+
     private var isBusy: Bool {
         switch phase {
         case .checking, .downloading, .installing: return true
@@ -160,11 +164,19 @@ final class Updater: ObservableObject {
         phase = .downloading(release)
         Task {
             do {
-                let dmg = try await Self.download(release.dmgURL)
+                let dmg = try await Self.download(release.dmgURL, version: release.versionText)
                 phase = .installing(release)
-                let target = try await Task.detached {
-                    try Self.replaceBundle(with: dmg)
-                }.value
+                let target: URL
+                do {
+                    target = try await Task.detached {
+                        try Self.replaceBundle(with: dmg)
+                    }.value
+                } catch {
+                    try? FileManager.default.removeItem(at: dmg)
+                    throw error
+                }
+                // 새 버전이 실제로 뜬 뒤에 이 DMG 하나만 지운다(removeCompletedInstaller).
+                Self.recordInstaller(dmg, version: release.versionText)
                 if !Self.relaunch(target) {
                     // 새 번들은 이미 설치됨 — 다음 수동 실행 때 반영된다. busy 상태로
                     // 남으면 이후 업데이트 확인까지 막히므로 .failed로 풀어준다.
@@ -177,15 +189,51 @@ final class Updater: ObservableObject {
         }
     }
 
-    nonisolated private static func download(_ url: URL) async throws -> URL {
+    nonisolated private static func download(_ url: URL, version: String) async throws -> URL {
         let (tmp, resp) = try await URLSession.shared.download(from: url)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            try? FileManager.default.removeItem(at: tmp)
             throw err("DMG 다운로드 실패")
         }
-        let dst = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AI Labor Office-update-\(UUID().uuidString).dmg")
+        let dst = installerURL(version: version)
+        try? FileManager.default.removeItem(at: dst)   // 같은 버전의 이전 시도분
         try FileManager.default.moveItem(at: tmp, to: dst)
         return dst
+    }
+
+    // MARK: - Installer cleanup
+
+    /// 업데이트에 쓴 DMG. 버전마다 이름이 달라서 지울 파일을 버전으로 특정한다.
+    nonisolated static func installerURL(version: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("AI-Labor-Office-\(version)-update.dmg")
+    }
+
+    private static let pendingInstallerKey = "pendingInstallerCleanup"
+
+    /// 번들 교체가 끝난 DMG를 기억해 둔다. 지우는 건 새 버전이 실행된 뒤다.
+    private static func recordInstaller(_ dmg: URL, version: String) {
+        UserDefaults.standard.set(["version": version, "path": dmg.path], forKey: pendingInstallerKey)
+    }
+
+    /// 실행 중인 앱이 기록된 버전 이상이면 그 버전으로의 업데이트가 끝난 것이다.
+    /// 그 버전의 DMG 경로 하나만 지우고, 다른 파일은 건드리지 않는다.
+    /// 아직 이전 버전이 실행 중이면(재시작 전) 기록을 남겨 다음 실행 때 지운다.
+    static func removeCompletedInstaller(defaults: UserDefaults = .standard,
+                                         current: [Int]? = nil) {
+        let current = current ?? currentVersion
+        guard let record = defaults.dictionary(forKey: pendingInstallerKey) else { return }
+        guard let versionText = record["version"] as? String,
+              let path = record["path"] as? String,
+              let version = parse(versionText) else {
+            defaults.removeObject(forKey: pendingInstallerKey)
+            return
+        }
+        if isNewer(version, than: current) { return }
+        defaults.removeObject(forKey: pendingInstallerKey)
+        let expected = installerURL(version: versionText).standardizedFileURL.path
+        guard URL(fileURLWithPath: path).standardizedFileURL.path == expected else { return }
+        try? FileManager.default.removeItem(atPath: expected)
     }
 
     /// Mounts the DMG, swaps the running bundle for the .app inside, unmounts.
@@ -198,7 +246,6 @@ final class Updater: ObservableObject {
                 "-nobrowse", "-readonly", "-mountpoint", mount.path)
         defer {
             _ = try? run("/usr/bin/hdiutil", "detach", mount.path, "-force")
-            try? fm.removeItem(at: dmg)
         }
 
         // 아무 .app이나 설치하면 위험하다 — 번들 ID가 우리 앱과 일치하는 것만 채택.
