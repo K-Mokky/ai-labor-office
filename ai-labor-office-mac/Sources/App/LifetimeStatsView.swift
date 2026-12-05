@@ -82,8 +82,12 @@ struct LifetimeStatsView: View {
                              value: s.map { fmtTokens($0.averageDailyTokens) } ?? "—")
                 LifetimeStat(title: "사용일 평균 비용",
                              value: s.map { fmtCost($0.averageDailyCost) } ?? "—")
+            }
+            HStack(spacing: 8) {
                 LifetimeStat(title: "오늘",
                              value: s.map { "\(fmtTokens($0.todayTokens)) · \(fmtCost($0.todayCost))" } ?? "—")
+                LifetimeStat(title: "이번 달",
+                             value: s.map { "\(fmtTokens($0.monthTokens)) · \(fmtCost($0.monthCost))" } ?? "—")
             }
             Text("API 추정 비용은 공개 단가로 환산한 값이에요. 구독 한도·크레딧과는 단위가 다릅니다.")
                 .font(.caption).foregroundStyle(.tertiary)

@@ -111,6 +111,18 @@ class AggregateTests(unittest.TestCase):
         snap = aggregate(events, now, preferred_provider="gemini")
         self.assertAlmostEqual(snap.fraction("today") or 0, 0.5)
 
+    def test_today_month_and_all_time_tokens(self) -> None:
+        now = _now()  # 2026-09-29 14:00 +09:00
+        month_start = now.replace(day=1, hour=0, minute=0)
+        events = [
+            UsageEvent(now - timedelta(hours=1), "claude-opus-4-8", 100, 1.0, "anthropic"),
+            UsageEvent(month_start, "claude-opus-4-8", 20, 0.5, "anthropic"),
+            UsageEvent(month_start - timedelta(seconds=1), "claude-opus-4-8", 3, 0.25, "anthropic"),
+        ]
+        snap = aggregate(events, now, preferred_provider="claude")
+        self.assertEqual((snap.today_tokens, snap.month_tokens, snap.total_tokens), (100, 120, 123))
+        self.assertAlmostEqual(snap.month_cost, 1.5)
+
 
 class CodexParseTests(unittest.TestCase):
     def test_windows_and_rollout(self) -> None:
@@ -339,6 +351,120 @@ class ProbeCacheTests(unittest.TestCase):
         cache.expire()  # after a new login the next read is live
         cache.read(lambda: calls.append(1) or probes.LimitReport())
         self.assertEqual(calls, [1])
+
+    def test_busy_interval_reads_sooner_but_not_after_failure(self) -> None:
+        now = datetime.now().astimezone()
+        good = LimitWindow("5h", "x", 0.3, now + timedelta(hours=1))
+        cache = probes.ProbeCache(600, 600)
+        cache.read(lambda: probes.LimitReport([good]))
+        calls = []
+        cache.read(lambda: calls.append(1) or probes.LimitReport([good]))
+        self.assertEqual(calls, [])  # idle: waits the full interval
+        cache.read(lambda: calls.append(1) or probes.LimitReport(issue="429"), interval=0)
+        self.assertEqual(calls, [1])  # busy: the shorter interval has passed
+        cache.read(lambda: calls.append(1) or probes.LimitReport([good]), interval=0)
+        self.assertEqual(calls, [1])  # a failure still waits out the backoff
+
+
+class ClaudeLoaderTests(unittest.TestCase):
+    @staticmethod
+    def _line(msg_id: str, output: int) -> str:
+        return json.dumps({
+            "type": "assistant",
+            "timestamp": "2026-12-05T00:00:00.000Z",
+            "message": {"id": msg_id, "model": "claude-opus-4-8",
+                        "usage": {"input_tokens": 10, "output_tokens": output}},
+        }) + "\n"
+
+    def test_reparses_only_changed_files_and_reports_busy(self) -> None:
+        import os
+        from ai_labor_office import loaders
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "p").mkdir()
+            live = root / "p" / "live.jsonl"
+            old = root / "p" / "old.jsonl"
+            live.write_text(self._line("a", 5) + self._line("a", 7), encoding="utf-8")
+            old.write_text(self._line("b", 1), encoding="utf-8")
+            stale = datetime.now().timestamp() - 3600
+            os.utime(old, (stale, stale))
+            parsed: list[str] = []
+            real_parse = loaders._parse_claude_transcript
+            from ai_labor_office import paths
+            saved = (loaders.claude_roots, loaders._parse_claude_transcript, dict(loaders._claude_cache),
+                     paths.gjc_sessions)
+            loaders.claude_roots = lambda: [root]
+            paths.gjc_sessions = lambda: root / "no-gjc"  # keep the real GJC sessions out
+            loaders._parse_claude_transcript = lambda p: parsed.append(p.name) or real_parse(p)
+            loaders._claude_cache.clear()
+            try:
+                events = loaders.load_claude()
+                self.assertEqual(sorted(e.tokens for e in events), [11, 17])  # streamed id kept last
+                self.assertEqual(sorted(parsed), ["live.jsonl", "old.jsonl"])
+                parsed.clear()
+                loaders.load_claude()
+                self.assertEqual(parsed, [])  # nothing changed: nothing re-read
+                with live.open("a", encoding="utf-8") as f:
+                    f.write(self._line("c", 3))
+                events = loaders.load_claude()
+                self.assertEqual(parsed, ["live.jsonl"])
+                self.assertEqual(len(events), 3)
+                self.assertTrue(loaders.claude_busy(120))
+                os.utime(live, (stale, stale))
+                self.assertFalse(loaders.claude_busy(120))
+            finally:
+                loaders.claude_roots, loaders._parse_claude_transcript = saved[0], saved[1]
+                paths.gjc_sessions = saved[3]
+                loaders._claude_cache.clear()
+                loaders._claude_cache.update(saved[2])
+
+
+class GJCLoaderTests(unittest.TestCase):
+    @staticmethod
+    def _reply(provider: str, response_id: str | None, tokens: int, model: str = "m") -> str:
+        msg = {"role": "assistant", "provider": provider, "model": model, "timestamp": 1796428329340,
+               "usage": {"input": tokens, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                         "cost": {"total": 0.5}}}
+        if response_id:
+            msg["responseId"] = response_id
+        return json.dumps({"type": "message", "id": f"e{tokens}", "message": msg}) + "\n"
+
+    def test_routes_by_provider_and_counts_each_reply_once(self) -> None:
+        import os
+        from ai_labor_office import loaders, paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "proj" / "resident-cache").mkdir(parents=True)
+            (root / "proj" / "a.jsonl").write_text(
+                self._reply("anthropic", "r1", 10) + self._reply("xai", "r2", 20)
+                + self._reply("opengateway", "r3", 40) + self._reply("anthropic", None, 80),
+                encoding="utf-8")
+            # a forked session repeats r1; the resident cache is not a session
+            (root / "proj" / "fork.jsonl").write_text(self._reply("anthropic", "r1", 10), encoding="utf-8")
+            (root / "proj" / "resident-cache" / "x.jsonl").write_text(
+                self._reply("anthropic", "r9", 1000), encoding="utf-8")
+            saved_root, saved_claude = paths.gjc_sessions, loaders.claude_roots
+            paths.gjc_sessions = lambda: root
+            loaders.claude_roots = lambda: []
+            loaders._gjc_cache.clear()
+            try:
+                claude = loaders.load_gjc("claude")
+                self.assertEqual(sorted(e.tokens for e in claude), [10, 80])
+                self.assertTrue(all(e.provider == "anthropic" and e.cost == 0.5 for e in claude))
+                self.assertEqual([e.tokens for e in loaders.load_gjc("grok")], [20])
+                self.assertEqual(loaders.load_gjc("gpt"), [])  # unknown gateways go nowhere
+                self.assertTrue(loaders.claude_busy(120))  # fresh sessions whose last reply is Anthropic
+                stale = datetime.now().timestamp() - 3600
+                for name in ("a.jsonl", "fork.jsonl"):
+                    os.utime(root / "proj" / name, (stale, stale))
+                self.assertFalse(loaders.claude_busy(120))
+                (root / "proj" / "b.jsonl").write_text(self._reply("xai", "r5", 5), encoding="utf-8")
+                self.assertFalse(loaders.claude_busy(120))  # a live Grok session is not Claude
+            finally:
+                paths.gjc_sessions, loaders.claude_roots = saved_root, saved_claude
+                loaders._gjc_cache.clear()
 
 
 if __name__ == "__main__":

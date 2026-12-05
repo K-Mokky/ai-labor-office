@@ -1,4 +1,5 @@
 """트레이 앱. 연결한 AI마다 아이콘 하나, 60초마다 갱신.
+Claude Code가 로그를 쓰는 동안에는 Claude만 5초마다 갱신한다.
 
 수집은 백그라운드 스레드에서 한다. UI 갱신은 refreshed 시그널로 메인 스레드에 돌아온다.
 로더가 실패해도 트레이는 죽지 않고 last_error에 소스 이름을 남긴다.
@@ -9,6 +10,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -20,7 +22,7 @@ from .aggregate import aggregate, preferred_for
 from .autostart import is_enabled, set_enabled
 from .connections import AIConnection, ConnectionStore, IconStore, source_available
 from .icons import tray_icon
-from .loaders import load_claude, load_codex, load_cursor, load_gemini, load_grok
+from .loaders import claude_busy, load_claude, load_gjc, load_codex, load_cursor, load_gemini, load_grok
 from .models import SnapshotIO, UsageSnapshot
 from .desktop import DesktopWidget, default_widget, normalize_config, source_title
 from .probes import (
@@ -40,6 +42,12 @@ from .windows import PopoverWindow, StatsWindow
 
 class AppState(QObject):
     refreshed = Signal()
+    # 백그라운드 검사가 메인 스레드에서 Claude 갱신을 시작하게 한다.
+    claude_busy_seen = Signal()
+    FULL_INTERVAL = 60
+    BUSY_INTERVAL = 5
+    # Claude Code transcript가 이 안에 쓰였으면 사용 중으로 본다.
+    BUSY_WINDOW = 120
 
     def __init__(self) -> None:
         super().__init__()
@@ -57,23 +65,68 @@ class AppState(QObject):
         self.claude_login = ClaudeLogin(self._login_changed)
         self._busy = False
         self._queued = False
+        self._queued_only: set[str] | None = None
+        self._last_full = 0.0
+        self._claude_busy = False
+        self._busy_check = False
+        # 직전 갱신의 AI별 결과. Claude만 갱신할 때 나머지는 이것을 쓴다.
+        self._last_events: dict[str, list] = {}
+        self._last_reports: dict[str, LimitReport] = {}
+        self._last_errors: dict[str, str] = {}
+        self.claude_busy_seen.connect(self._refresh_claude, Qt.ConnectionType.QueuedConnection)
 
-    def refresh(self) -> None:
+    def tick(self) -> None:
+        """5초마다: 60초가 지났으면 전체, 아니면 Claude Code가 쓰는 중일 때만 Claude."""
+        if time.monotonic() - self._last_full >= self.FULL_INTERVAL:
+            self.refresh()
+            return
+        if self._busy or self._busy_check or not any(c.source == "claude" for c in self.connections):
+            return
+        self._busy_check = True
+
+        def check() -> None:
+            busy = claude_busy(self.BUSY_WINDOW)
+            self._claude_busy = busy
+            self._busy_check = False
+            if busy:
+                self.claude_busy_seen.emit()
+
+        threading.Thread(target=check, daemon=True).start()
+
+    def _refresh_claude(self) -> None:
+        self.refresh({"claude"})
+
+    def refresh(self, only: set[str] | None = None) -> None:
+        """`only`이 있으면 그 AI만 갱신하고 나머지는 직전 결과를 쓴다."""
         if self._busy:
+            if self._queued and self._queued_only is not None and only is not None:
+                self._queued_only |= only
+            else:
+                self._queued_only = None if self._queued else only
             self._queued = True
             return
         self._busy = True
+        if only is None:
+            self._last_full = time.monotonic()
         conns = list(self.connections)
-        threading.Thread(target=self._refresh_worker, args=(conns,), daemon=True).start()
+        threading.Thread(target=self._refresh_worker, args=(conns, only), daemon=True).start()
 
-    def _refresh_worker(self, conns: list[AIConnection]) -> None:
+    def _refresh_worker(self, conns: list[AIConnection], only: set[str] | None) -> None:
         # AI마다 한 갈래: 로컬 기록을 읽고, 같은 앱·CLI 로그인으로 한도를 읽는다.
         # CLI를 띄우는 프로브(codex app-server, claude 갱신)는 몇 초 걸려서 갈래를 병렬로 돌린다.
         # 로더 예외는 그 AI만 건너뛴다. 한 로그가 깨져도 나머지 아이콘은 갱신된다.
-        errors: list[str] = []
-        by_source: dict[str, list] = {}
-        reports: dict[str, LimitReport] = {}
+        connected = {c.source for c in conns}
+        lanes = connected if only is None else only & connected
+        kept = connected - lanes
+        errors_by: dict[str, str] = {s: e for s, e in self._last_errors.items() if s in kept}
+        by_source: dict[str, list] = {s: e for s, e in self._last_events.items() if s in kept}
+        reports: dict[str, LimitReport] = {s: r for s, r in self._last_reports.items() if s in kept}
         billing: dict[str, object] = {}
+        if "grok" in kept:
+            billing["grok"] = self.grok_billing
+        if "cursor" in kept:
+            billing["cursor"] = self.cursor_billing
+        claude_is_busy = self._claude_busy
         lock = threading.Lock()
 
         def lane(source: str) -> None:
@@ -83,7 +136,7 @@ class AppState(QObject):
             try:
                 if source == "claude":
                     events = load_claude()
-                    report = fetch_claude_limits()
+                    report = fetch_claude_limits(claude_is_busy)
                 elif source == "gpt":
                     codex = load_codex()
                     events = codex.events
@@ -106,17 +159,22 @@ class AppState(QObject):
                     billing["cursor"] = cursor
             except Exception as exc:  # a broken log must not kill the tray
                 error = f"{source}: {exc}"
+            try:  # this AI's replies through GJC, attributed by provider
+                events = events + load_gjc(source)
+            except Exception as exc:
+                error = error or f"gjc: {exc}"
             with lock:
                 by_source[source] = events
                 reports[source] = report
                 if error:
-                    errors.append(error)
+                    errors_by[source] = error
 
-        threads = [threading.Thread(target=lane, args=(s,), daemon=True) for s in {c.source for c in conns}]
+        threads = [threading.Thread(target=lane, args=(s,), daemon=True) for s in lanes]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
+        errors = list(errors_by.values())
 
         limits = {source: report.windows for source, report in reports.items()}
         now = datetime.now().astimezone()
@@ -144,6 +202,9 @@ class AppState(QObject):
             SnapshotIO.save_payload(payload)
         except OSError as exc:
             errors.append(f"save: {exc}")
+        self._last_events = by_source
+        self._last_reports = reports
+        self._last_errors = errors_by
         self.snapshots = snaps
         self.combined = combined
         self.grok_billing = grok_billing
@@ -155,7 +216,8 @@ class AppState(QObject):
         self.refreshed.emit()
         if self._queued:
             self._queued = False
-            self.refresh()
+            only, self._queued_only = self._queued_only, None
+            self.refresh(only)
 
     def add_connection(self, source: str, color: str) -> None:
         if any(c.source == source for c in self.connections):
@@ -273,8 +335,8 @@ class TrayApp:
         self.popover.quit_requested.connect(self.qt.quit)
         self.popover.open_stats.connect(lambda cid, combined: self.stats.show_for(cid or None, combined))
         self.timer = QTimer()
-        self.timer.setInterval(60_000)
-        self.timer.timeout.connect(self.state.refresh)
+        self.timer.setInterval(AppState.BUSY_INTERVAL * 1000)
+        self.timer.timeout.connect(self.state.tick)
         self.timer.start()
         self._sync_icons()
         self._sync_widgets()
@@ -351,7 +413,7 @@ class TrayApp:
             menu.addAction(combined)
         menu.addSeparator()
         refresh = QAction("새로고침")
-        refresh.triggered.connect(self.state.refresh)
+        refresh.triggered.connect(lambda: self.state.refresh())
         menu.addAction(refresh)
         menu.addSeparator()
         desktop = QAction("바탕화면에 요약 고정")

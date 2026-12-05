@@ -5,7 +5,8 @@ import WidgetKit
 
 // 사용량 수집과 집계의 중심.
 // 연결한 AI마다 공식 앱·CLI의 로컬 기록을 읽고, 같은 로그인으로 한도를 조회한 뒤 스냅샷을 만든다.
-// 60초 갱신은 메뉴바가 보일 때만 돈다. 진행 중인 갱신 위에는 다음 한 번만 큐에 쌓는다.
+// 갱신은 메뉴바가 보일 때만 돈다. 전체는 60초마다, Claude Code가 로그를 쓰는 중이면 Claude만 5초마다.
+// 진행 중인 갱신 위에는 다음 한 번만 큐에 쌓는다.
 // SQLite는 원본을 열지 않고 WAL까지 복사한 임시 파일을 읽는다.
 struct UsageEvent {
     let ts: Date
@@ -27,16 +28,30 @@ final class UsageStore: ObservableObject {
     @Published var lastRefresh: Date?
 
     private var timer: Timer?
-    /// The 60s refresh only runs while the app is active: a menu bar icon is
+    /// Full refresh cadence, and the Claude-only cadence while Claude Code is busy.
+    static let fullInterval: TimeInterval = 60
+    static let busyInterval: TimeInterval = 5
+    /// Claude Code counts as busy while one of its transcripts was written this recently.
+    static let busyWindow: TimeInterval = 120
+    private var lastFullRefresh = Date.distantPast
+    /// Set by the tick's background check; also tells the quota probe to read faster.
+    private var claudeBusy = false
+    private var busyCheckInFlight = false
+    /// The previous pass per AI, reused by a partial (Claude-only) refresh.
+    private var lastEvents: [SourceKind: [UsageEvent]] = [:]
+    private var lastReports: [SourceKind: LimitReport] = [:]
+    /// The refresh loop only runs while the app is active: a menu bar icon is
     /// visible or the popover is open. When every icon is hidden (fullscreen,
     /// display asleep, menu bar overflow) the timer stops so nothing wakes the
     /// CPU or hits the network. The app drives this via `setActive`; explicit
     /// refreshes (manual button, connection edits) always run regardless.
     private var active = false
     /// Refresh runs on a background queue and can take a while on the first
-    /// codex scan; the 60s timer must not stack a second pass on top of it.
+    /// codex scan; the timer must not stack a second pass on top of it.
     private var refreshInFlight = false
     private var refreshQueued = false
+    /// Lanes of the queued pass; nil = every connected AI.
+    private var queuedOnly: Set<SourceKind>?
 
     init() {
         connections = ConnectionStore.load()
@@ -52,8 +67,29 @@ final class UsageStore: ObservableObject {
         timer = nil
         guard on else { return }
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            self?.refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: Self.busyInterval, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+    }
+
+    /// Every 5s: a full pass once 60s have passed; otherwise Claude alone, and
+    /// only while Claude Code is writing its logs. Idle ticks cost one stat walk.
+    private func tick() {
+        if Date().timeIntervalSince(lastFullRefresh) >= Self.fullInterval {
+            refresh()
+            return
+        }
+        guard connections.contains(where: { $0.source == .claude }),
+              !busyCheckInFlight, !refreshInFlight else { return }
+        busyCheckInFlight = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let busy = Self.claudeBusy(within: Self.busyWindow)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.busyCheckInFlight = false
+                self.claudeBusy = busy
+                if busy { self.refresh(only: [.claude]) }
+            }
         }
     }
 
@@ -90,24 +126,42 @@ final class UsageStore: ObservableObject {
 
     // MARK: - Refresh
 
-    func refresh() {
-        guard !refreshInFlight else { refreshQueued = true; return }
+    /// `only` limits the pass to those AIs; the others keep their last pass.
+    func refresh(only: Set<SourceKind>? = nil) {
+        guard !refreshInFlight else {
+            if refreshQueued, let queued = queuedOnly, let only {
+                queuedOnly = queued.union(only)
+            } else {
+                queuedOnly = refreshQueued ? nil : only
+            }
+            refreshQueued = true
+            return
+        }
         refreshInFlight = true
         let conns = connections
+        let connected = Set(conns.map(\.source))
+        let lanes = only.map { $0.intersection(connected) } ?? connected
+        if only == nil { lastFullRefresh = Date() }
+        let claudeBusy = claudeBusy
+        let keptEvents = lastEvents.filter { connected.contains($0.key) && !lanes.contains($0.key) }
+        let keptReports = lastReports.filter { connected.contains($0.key) && !lanes.contains($0.key) }
+        let keptGrok = lanes.contains(.grok) || !connected.contains(.grok) ? nil : grokBilling
+        let keptCursor = lanes.contains(.cursor) || !connected.contains(.cursor) ? nil : cursorBilling
+        let keptErrors = only == nil ? [] : (lastError.map { [$0] } ?? [])
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            var errors: [String] = []
-            var bySource: [SourceKind: [UsageEvent]] = [:]
-            var reports: [SourceKind: LimitReport] = [:]
-            var grokBilling: GrokBilling?
-            var cursorBilling: CursorBilling?
+            var errors: [String] = keptErrors
+            var bySource = keptEvents
+            var reports = keptReports
+            var grokBilling = keptGrok
+            var cursorBilling = keptCursor
             let lock = NSLock()
             let group = DispatchGroup()
 
             // One lane per AI: local history, then the quota read with the
             // same app/CLI login. Lanes run in parallel because a CLI-backed
             // probe (codex app-server, claude renewal) can take seconds.
-            for source in Set(conns.map(\.source)) {
+            for source in lanes {
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { group.leave() }
@@ -117,7 +171,7 @@ final class UsageStore: ObservableObject {
                     switch source {
                     case .claude:
                         events = Self.loadClaudeProjects()
-                        report = ClaudeUsageProbe.fetch()
+                        report = ClaudeUsageProbe.fetch(busy: claudeBusy)
                     case .gpt:
                         let codex = Self.loadCodexSessions()
                         events = codex.events
@@ -139,6 +193,8 @@ final class UsageStore: ObservableObject {
                                              issue: r.issue)
                         lock.lock(); cursorBilling = r.billing; lock.unlock()
                     }
+                    // Replies this AI gave through GJC, attributed by provider.
+                    events += Self.loadGJC(for: source)
                     lock.lock()
                     bySource[source] = events
                     reports[source] = report
@@ -172,6 +228,8 @@ final class UsageStore: ObservableObject {
 
             DispatchQueue.main.async {
                 self.refreshInFlight = false
+                self.lastEvents = bySource
+                self.lastReports = reports
                 self.snapshots = snaps
                 self.combined = combined
                 self.grokBilling = grokBilling
@@ -184,7 +242,9 @@ final class UsageStore: ObservableObject {
                 WidgetCenter.shared.reloadAllTimelines()
                 if self.refreshQueued {      // e.g. a connection changed mid-scan
                     self.refreshQueued = false
-                    self.refresh()
+                    let only = self.queuedOnly
+                    self.queuedOnly = nil
+                    self.refresh(only: only)
                 }
             }
         }
@@ -238,63 +298,236 @@ final class UsageStore: ObservableObject {
                 app + "/claude-code-sessions"]
     }
 
-    static func loadClaudeProjects() -> [UsageEvent] {
+    /// `.jsonl` files under `roots` with their size and modification time.
+    private static func jsonlFiles(under roots: [String]) -> [(path: String, size: UInt64, modified: Date)] {
         let fm = FileManager.default
-        var files: [String] = []
-        for root in claudeRoots {
+        var files: [(path: String, size: UInt64, modified: Date)] = []
+        for root in roots {
             guard let en = fm.enumerator(atPath: root) else { continue }
             for case let rel as String in en {
                 let name = (rel as NSString).lastPathComponent
-                if name == "node_modules" || name == ".git" || name == "vm_bundles" {
+                if ["node_modules", ".git", "vm_bundles", "resident-cache"].contains(name) {
                     en.skipDescendants()
                 } else if rel.hasSuffix(".jsonl") {
-                    files.append(root + "/" + rel)
+                    let attrs = en.fileAttributes
+                    files.append((root + "/" + rel,
+                                  (attrs?[.size] as? NSNumber)?.uint64Value ?? 0,
+                                  attrs?[.modificationDate] as? Date ?? .distantPast))
                 }
             }
         }
+        return files
+    }
 
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoPlain = ISO8601DateFormatter()
+    private static func claudeFiles() -> [(path: String, size: UInt64, modified: Date)] {
+        jsonlFiles(under: claudeRoots)
+    }
+
+    /// True while Claude Code (CLI or the Claude app's Code sessions) wrote a
+    /// transcript within `window` seconds, or a GJC session whose latest reply
+    /// came from Anthropic did. claude.ai on the web leaves no local log.
+    static func claudeBusy(within window: TimeInterval) -> Bool {
+        let cutoff = Date().addingTimeInterval(-window)
+        if claudeFiles().contains(where: { $0.modified > cutoff }) { return true }
+        return jsonlFiles(under: [gjcRoot]).contains { file in
+            file.modified > cutoff && gjcLastProvider(file.path) == "anthropic"
+        }
+    }
+
+    /// Parsed transcript per file, reused while its size and mtime are unchanged,
+    /// so the 5s refresh during a Claude session re-reads only the live file.
+    private struct ClaudeFileCache {
+        var size: UInt64
+        var modified: Date
+        var events: [(id: String?, event: UsageEvent)]
+    }
+    private static var claudeCache: [String: ClaudeFileCache] = [:]
+
+    static func loadClaudeProjects() -> [UsageEvent] {
+        let files = claudeFiles()
+        let live = Set(files.map(\.path))
+        claudeCache = claudeCache.filter { live.contains($0.key) }
 
         // Streaming rewrites entries with the same message id; keep the last one.
         var byMessageID: [String: UsageEvent] = [:]
         var anonymous: [UsageEvent] = []
-
-        for path in files {
-            guard let data = fm.contents(atPath: path),
-                  let text = String(data: data, encoding: .utf8) else { continue }
-            for line in text.split(separator: "\n") {
-                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                      obj["type"] as? String == "assistant",
-                      let msg = obj["message"] as? [String: Any],
-                      let model = msg["model"] as? String,
-                      model != "<synthetic>",
-                      let usage = msg["usage"] as? [String: Any],
-                      let tsStr = obj["timestamp"] as? String,
-                      let ts = iso.date(from: tsStr) ?? isoPlain.date(from: tsStr)
-                else { continue }
-
-                let input = usage["input_tokens"] as? Int ?? 0
-                let output = usage["output_tokens"] as? Int ?? 0
-                let cacheRead = usage["cache_read_input_tokens"] as? Int ?? 0
-                let cacheWrite = usage["cache_creation_input_tokens"] as? Int ?? 0
-                let tokens = input + output + cacheRead + cacheWrite
-                guard tokens > 0 else { continue }
-
-                let cost = (obj["costUSD"] as? Double)
-                    ?? estimateCost(model: model, input: input, output: output,
-                                    cacheRead: cacheRead, cacheWrite: cacheWrite)
-                let ev = UsageEvent(ts: ts, model: model, tokens: tokens, cost: cost,
-                                    provider: "anthropic")
-                if let id = msg["id"] as? String {
-                    byMessageID[id] = ev
-                } else {
-                    anonymous.append(ev)
-                }
+        for file in files {
+            let parsed: [(id: String?, event: UsageEvent)]
+            if let hit = claudeCache[file.path], hit.size == file.size, hit.modified == file.modified {
+                parsed = hit.events
+            } else {
+                parsed = parseClaudeTranscript(file.path)
+                claudeCache[file.path] = ClaudeFileCache(size: file.size, modified: file.modified,
+                                                         events: parsed)
+            }
+            for (id, ev) in parsed {
+                if let id { byMessageID[id] = ev } else { anonymous.append(ev) }
             }
         }
         return Array(byMessageID.values) + anonymous
+    }
+
+    private static func parseClaudeTranscript(_ path: String) -> [(id: String?, event: UsageEvent)] {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        var out: [(id: String?, event: UsageEvent)] = []
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else { return out }
+        for line in text.split(separator: "\n") {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  obj["type"] as? String == "assistant",
+                  let msg = obj["message"] as? [String: Any],
+                  let model = msg["model"] as? String,
+                  model != "<synthetic>",
+                  let usage = msg["usage"] as? [String: Any],
+                  let tsStr = obj["timestamp"] as? String,
+                  let ts = iso.date(from: tsStr) ?? isoPlain.date(from: tsStr)
+            else { continue }
+
+            let input = usage["input_tokens"] as? Int ?? 0
+            let output = usage["output_tokens"] as? Int ?? 0
+            let cacheRead = usage["cache_read_input_tokens"] as? Int ?? 0
+            let cacheWrite = usage["cache_creation_input_tokens"] as? Int ?? 0
+            let tokens = input + output + cacheRead + cacheWrite
+            guard tokens > 0 else { continue }
+
+            let cost = (obj["costUSD"] as? Double)
+                ?? estimateCost(model: model, input: input, output: output,
+                                cacheRead: cacheRead, cacheWrite: cacheWrite)
+            out.append((msg["id"] as? String,
+                        UsageEvent(ts: ts, model: model, tokens: tokens, cost: cost,
+                                   provider: "anthropic")))
+        }
+        return out
+    }
+
+    // MARK: - GJC (Gajae Code) session JSONL
+    /// GJC가 ~/.gjc/agent/sessions/**/*.jsonl에 남기는 assistant 메시지. 메시지마다 provider가 있어
+    /// 그 provider의 AI 연결로만 보낸다. 모르는 provider(게이트웨이 등)는 어느 AI에도 넣지 않는다.
+    /// 같은 응답이 세션 분기로 두 파일에 남아도 responseId로 한 번만 센다.
+    static var gjcRoot: String { SnapshotIO.realHome + "/.gjc/agent/sessions" }
+
+    static func gjcSource(provider: String) -> SourceKind? {
+        switch provider {
+        case "anthropic": return .claude
+        case "openai-codex": return .gpt
+        case "google-gemini-cli", "google-antigravity": return .gemini
+        case "xai", "grok-build": return .grok
+        case "cursor": return .cursor
+        default: return nil
+        }
+    }
+
+    private static func gjcEventProvider(_ source: SourceKind) -> String {
+        switch source {
+        case .claude: return "anthropic"
+        case .gpt: return "openai"
+        case .gemini: return "google"
+        case .grok: return "xai"
+        case .cursor: return "cursor"
+        }
+    }
+
+    private struct GJCFileCache {
+        var size: UInt64
+        var modified: Date
+        var events: [(id: String, source: SourceKind, event: UsageEvent)]
+    }
+    private static var gjcCache: [String: GJCFileCache] = [:]
+    /// Lanes run in parallel and each asks for its own provider; the first
+    /// parses, the rest read the cache.
+    private static let gjcLock = NSLock()
+
+    static func loadGJC(for source: SourceKind) -> [UsageEvent] {
+        gjcLock.lock()
+        defer { gjcLock.unlock() }
+        let files = jsonlFiles(under: [gjcRoot])
+        let live = Set(files.map(\.path))
+        gjcCache = gjcCache.filter { live.contains($0.key) }
+        var seen = Set<String>()
+        var out: [UsageEvent] = []
+        for file in files {
+            let parsed: [(id: String, source: SourceKind, event: UsageEvent)]
+            if let hit = gjcCache[file.path], hit.size == file.size, hit.modified == file.modified {
+                parsed = hit.events
+            } else {
+                parsed = parseGJCSession(file.path)
+                gjcCache[file.path] = GJCFileCache(size: file.size, modified: file.modified, events: parsed)
+            }
+            for p in parsed where p.source == source && seen.insert(p.id).inserted {
+                out.append(p.event)
+            }
+        }
+        return out
+    }
+
+    private static func parseGJCSession(_ path: String) -> [(id: String, source: SourceKind, event: UsageEvent)] {
+        var out: [(id: String, source: SourceKind, event: UsageEvent)] = []
+        guard let data = FileManager.default.contents(atPath: path) else { return out }
+        for obj in jsonLines(data, containing: "\"usage\"") {
+            guard obj["type"] as? String == "message",
+                  let msg = obj["message"] as? [String: Any],
+                  msg["role"] as? String == "assistant",
+                  let provider = msg["provider"] as? String,
+                  let source = gjcSource(provider: provider),
+                  let model = msg["model"] as? String,
+                  let usage = msg["usage"] as? [String: Any],
+                  let ms = ProbeHTTP.number(msg["timestamp"])
+            else { continue }
+            let input = usage["input"] as? Int ?? 0
+            let output = usage["output"] as? Int ?? 0
+            let cacheRead = usage["cacheRead"] as? Int ?? 0
+            let cacheWrite = usage["cacheWrite"] as? Int ?? 0
+            let tokens = input + output + cacheRead + cacheWrite
+            guard tokens > 0 else { continue }
+            let recorded = ProbeHTTP.number((usage["cost"] as? [String: Any])?["total"]) ?? 0
+            let cost = recorded > 0 ? recorded
+                : estimateCost(model: model, input: input, output: output,
+                               cacheRead: cacheRead, cacheWrite: cacheWrite)
+            let id = (msg["responseId"] as? String) ?? "\(path)#\(obj["id"] as? String ?? "\(out.count)")"
+            out.append((id, source, UsageEvent(ts: Date(timeIntervalSince1970: ms / 1000), model: model,
+                                               tokens: tokens, cost: cost,
+                                               provider: gjcEventProvider(source))))
+        }
+        return out
+    }
+
+    /// JSON objects of the lines that contain `needle`. Works on bytes: GJC
+    /// sessions run to hundreds of megabytes, and splitting them as Swift
+    /// `String`s made the first scan about three times slower.
+    private static func jsonLines(_ data: Data, containing needle: String) -> [[String: Any]] {
+        let pattern = Data(needle.utf8)
+        var out: [[String: Any]] = []
+        var start = data.startIndex
+        while start < data.endIndex {
+            let end = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
+            if data.range(of: pattern, in: start..<end) != nil,
+               let obj = try? JSONSerialization.jsonObject(with: data[start..<end]) as? [String: Any] {
+                out.append(obj)
+            }
+            start = end + 1
+        }
+        return out
+    }
+
+    /// Provider of the newest assistant reply in a GJC session, read from the
+    /// file's tail only (sessions grow to megabytes).
+    private static func gjcLastProvider(_ path: String) -> String? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        guard let end = try? handle.seekToEnd() else { return nil }
+        try? handle.seek(toOffset: end > 262_144 ? end - 262_144 : 0)
+        // The cut may split a UTF-8 sequence; decoding repairs it instead of failing.
+        guard let data = try? handle.readToEnd() else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        for line in text.split(separator: "\n").reversed() where line.contains("\"usage\"") {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let msg = obj["message"] as? [String: Any],
+                  msg["role"] as? String == "assistant" else { continue }
+            return msg["provider"] as? String
+        }
+        return nil
     }
 
     // MARK: - Codex CLI rollout JSONL
@@ -1080,9 +1313,10 @@ final class UsageStore: ObservableObject {
         let cal = Calendar.current
         let todayKey = dayKeyFormatter.string(from: now)
         let weekStart = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now))!
+        let monthStart = cal.dateInterval(of: .month, for: now)!.start
 
-        var totalCost = 0.0, todayCost = 0.0, weekCost = 0.0
-        var totalTokens = 0, todayTokens = 0, weekTokens = 0
+        var totalCost = 0.0, todayCost = 0.0, weekCost = 0.0, monthCost = 0.0
+        var totalTokens = 0, todayTokens = 0, weekTokens = 0, monthTokens = 0
         var totalMessages = 0
         var days: [String: DayUsage] = [:]
         var models: [String: ModelUsage] = [:]
@@ -1099,6 +1333,7 @@ final class UsageStore: ObservableObject {
 
             if key == todayKey { todayCost += e.cost; todayTokens += e.tokens }
             if e.ts >= weekStart { weekCost += e.cost; weekTokens += e.tokens }
+            if e.ts >= monthStart { monthCost += e.cost; monthTokens += e.tokens }
 
             var m = models[e.model] ?? ModelUsage(id: e.model, name: prettyModelName(e.model),
                                                   cost: 0, tokens: 0, messages: 0)
@@ -1157,6 +1392,7 @@ final class UsageStore: ObservableObject {
             generatedAt: now,
             totalCost: totalCost, totalTokens: totalTokens, totalMessages: totalMessages,
             todayCost: todayCost, todayTokens: todayTokens,
+            monthCost: monthCost, monthTokens: monthTokens,
             weekCost: weekCost, weekTokens: weekTokens,
             sessionCost: sessionCost, sessionTokens: sessionTokens,
             sessionStart: sessionStart, sessionEnd: sessionEnd,

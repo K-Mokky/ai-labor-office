@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +27,8 @@ __all__ = [
     "CodexData",
     "SQLiteError",
     "load_claude",
+    "claude_busy",
+    "load_gjc",
     "load_codex",
     "load_gemini",
     "load_cursor",
@@ -63,7 +67,7 @@ def _walk_files(root: Path, suffix: str):
     if not root.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in ("node_modules", ".git", "vm_bundles")]
+        dirnames[:] = [d for d in dirnames if d not in ("node_modules", ".git", "vm_bundles", "resident-cache")]
         for name in filenames:
             if name.endswith(suffix):
                 yield Path(dirpath) / name
@@ -82,14 +86,63 @@ def claude_roots() -> list[Path]:
     return roots
 
 
+def _jsonl_files(roots: list[Path]) -> list[tuple[Path, int, float]]:
+    files: list[tuple[Path, int, float]] = []
+    for root in roots:
+        for path in _walk_files(root, ".jsonl") or ():
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            files.append((path, st.st_size, st.st_mtime))
+    return files
+
+
+def _claude_files() -> list[tuple[Path, int, float]]:
+    return _jsonl_files(claude_roots())
+
+
+def claude_busy(window: float) -> bool:
+    """Claude Code(CLI 또는 Claude 앱의 Code 세션)가 `window`초 안에 transcript를 썼거나,
+    마지막 응답이 Anthropic인 GJC 세션이 그동안 쓰였는지. 웹 claude.ai는 로컬 기록이 없어 알 수 없다."""
+    cutoff = time.time() - window
+    if any(mtime > cutoff for _, _, mtime in _claude_files()):
+        return True
+    return any(mtime > cutoff and _gjc_last_provider(path) == "anthropic"
+               for path, _, mtime in _jsonl_files([paths.gjc_sessions()]))
+
+
+# 파일별 파싱 결과. 크기와 mtime이 같으면 다시 읽지 않는다.
+# Claude Code를 쓰는 동안 5초마다 갱신해도 바뀐 파일만 읽는다.
+_claude_cache: dict[Path, tuple[int, float, list[tuple[str | None, UsageEvent]]]] = {}
+
+
 def load_claude() -> list[UsageEvent]:
     by_id: dict[str, UsageEvent] = {}
     anonymous: list[UsageEvent] = []
-    files = [path for root in claude_roots() for path in (_walk_files(root, ".jsonl") or ())]
-    for path in files:
-        text = _read_text(path)
-        if not text:
-            continue
+    files = _claude_files()
+    live = {path for path, _, _ in files}
+    for gone in [path for path in _claude_cache if path not in live]:
+        del _claude_cache[gone]
+    for path, size, mtime in files:
+        hit = _claude_cache.get(path)
+        if hit and hit[0] == size and hit[1] == mtime:
+            parsed = hit[2]
+        else:
+            parsed = _parse_claude_transcript(path)
+            _claude_cache[path] = (size, mtime, parsed)
+        for msg_id, event in parsed:
+            if msg_id is None:
+                anonymous.append(event)
+            else:
+                by_id[msg_id] = event
+    return list(by_id.values()) + anonymous
+
+
+def _parse_claude_transcript(path: Path) -> list[tuple[str | None, UsageEvent]]:
+    parsed: list[tuple[str | None, UsageEvent]] = []
+    text = _read_text(path)
+    if text:
         for obj in iter_jsonl(text):
             if obj.get("type") != "assistant":
                 continue
@@ -114,13 +167,117 @@ def load_claude() -> list[UsageEvent]:
             cost = recorded if recorded is not None else estimate_cost(
                 model, inp, out, cache_read, cache_write
             )
-            event = UsageEvent(ts, model, tokens, cost, "anthropic")
             msg_id = msg.get("id")
-            if isinstance(msg_id, str):
-                by_id[msg_id] = event
+            parsed.append((msg_id if isinstance(msg_id, str) else None,
+                           UsageEvent(ts, model, tokens, cost, "anthropic")))
+    return parsed
+
+
+# --- GJC (Gajae Code) -------------------------------------------------------
+
+
+# ~/.gjc/agent/sessions/**/*.jsonl의 assistant 메시지. 메시지마다 provider가 있어
+# 그 provider의 AI 연결로만 보낸다. 모르는 provider(게이트웨이 등)는 어느 AI에도 넣지 않는다.
+# 같은 응답이 세션 분기로 두 파일에 남아도 responseId로 한 번만 센다.
+GJC_SOURCES = {
+    "anthropic": "claude",
+    "openai-codex": "gpt",
+    "google-gemini-cli": "gemini",
+    "google-antigravity": "gemini",
+    "xai": "grok",
+    "grok-build": "grok",
+    "cursor": "cursor",
+}
+_GJC_EVENT_PROVIDER = {"claude": "anthropic", "gpt": "openai", "gemini": "google", "grok": "xai", "cursor": "cursor"}
+
+_gjc_cache: dict[Path, tuple[int, float, list[tuple[str, str, UsageEvent]]]] = {}
+# 갈래는 병렬이고 각자 자기 provider를 묻는다. 처음 온 갈래가 파싱하고 나머지는 캐시를 읽는다.
+_gjc_lock = threading.Lock()
+
+
+def load_gjc(source: str) -> list[UsageEvent]:
+    with _gjc_lock:
+        files = _jsonl_files([paths.gjc_sessions()])
+        live = {path for path, _, _ in files}
+        for gone in [path for path in _gjc_cache if path not in live]:
+            del _gjc_cache[gone]
+        seen: set[str] = set()
+        out: list[UsageEvent] = []
+        for path, size, mtime in files:
+            hit = _gjc_cache.get(path)
+            if hit and hit[0] == size and hit[1] == mtime:
+                parsed = hit[2]
             else:
-                anonymous.append(event)
-    return list(by_id.values()) + anonymous
+                parsed = _parse_gjc_session(path)
+                _gjc_cache[path] = (size, mtime, parsed)
+            for event_id, event_source, event in parsed:
+                if event_source == source and event_id not in seen:
+                    seen.add(event_id)
+                    out.append(event)
+        return out
+
+
+def _gjc_assistant(obj) -> dict | None:
+    if not isinstance(obj, dict) or obj.get("type") != "message":
+        return None
+    msg = obj.get("message")
+    if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        return None
+    return msg
+
+
+def _parse_gjc_session(path: Path) -> list[tuple[str, str, UsageEvent]]:
+    parsed: list[tuple[str, str, UsageEvent]] = []
+    text = _read_text(path)
+    if not text:
+        return parsed
+    for line in text.splitlines():
+        if '"usage"' not in line:
+            continue
+        obj = parse_json(line)
+        msg = _gjc_assistant(obj)
+        if msg is None:
+            continue
+        source = GJC_SOURCES.get(msg.get("provider"))
+        model = msg.get("model")
+        usage = msg.get("usage")
+        ms = as_float(msg.get("timestamp"))
+        if source is None or not isinstance(model, str) or not isinstance(usage, dict) or ms is None:
+            continue
+        inp = as_int(usage.get("input"))
+        out = as_int(usage.get("output"))
+        cache_read = as_int(usage.get("cacheRead"))
+        cache_write = as_int(usage.get("cacheWrite"))
+        tokens = inp + out + cache_read + cache_write
+        if tokens <= 0:
+            continue
+        cost_obj = usage.get("cost")
+        recorded = as_float(cost_obj.get("total")) if isinstance(cost_obj, dict) else None
+        cost = recorded if recorded else estimate_cost(model, inp, out, cache_read, cache_write)
+        response_id = msg.get("responseId")
+        event_id = response_id if isinstance(response_id, str) else f"{path}#{obj.get('id', len(parsed))}"
+        ts = datetime.fromtimestamp(ms / 1000).astimezone()
+        parsed.append((event_id, source, UsageEvent(ts, model, tokens, cost, _GJC_EVENT_PROVIDER[source])))
+    return parsed
+
+
+def _gjc_last_provider(path: Path) -> str | None:
+    """세션의 마지막 assistant 응답 provider. 파일이 커서 끝 256KB만 읽는다."""
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 262_144))
+            tail = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        if '"usage"' not in line:
+            continue
+        msg = _gjc_assistant(parse_json(line))
+        if msg is not None:
+            provider = msg.get("provider")
+            return provider if isinstance(provider, str) else None
+    return None
 
 
 # --- Codex -----------------------------------------------------------------

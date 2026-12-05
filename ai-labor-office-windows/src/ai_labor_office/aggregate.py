@@ -27,9 +27,10 @@ def aggregate(
     now = now or datetime.now().astimezone()
     today = day_key(now)
     week_start = (now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6))
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
-    total_cost = today_cost = week_cost = 0.0
-    total_tokens = today_tokens = week_tokens = total_messages = 0
+    total_cost = today_cost = week_cost = month_cost = 0.0
+    total_tokens = today_tokens = week_tokens = month_tokens = total_messages = 0
     days: dict[str, DayUsage] = {}
     models: dict[str, ModelUsage] = {}
 
@@ -49,6 +50,9 @@ def aggregate(
         if event.ts >= week_start:
             week_cost += event.cost
             week_tokens += event.tokens
+        if event.ts >= month_start:
+            month_cost += event.cost
+            month_tokens += event.tokens
         model = models.get(event.model) or ModelUsage(event.model, pretty_model_name(event.model))
         model.cost += event.cost
         model.tokens += event.tokens
@@ -99,6 +103,8 @@ def aggregate(
         total_messages=total_messages,
         today_cost=today_cost,
         today_tokens=today_tokens,
+        month_cost=month_cost,
+        month_tokens=month_tokens,
         week_cost=week_cost,
         week_tokens=week_tokens,
         session_cost=session_cost,

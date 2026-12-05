@@ -106,6 +106,8 @@ class UsageSnapshot:
     total_messages: int = 0
     today_cost: float = 0.0
     today_tokens: int = 0
+    month_cost: float = 0.0
+    month_tokens: int = 0
     week_cost: float = 0.0
     week_tokens: int = 0
     session_cost: float = 0.0
@@ -357,6 +359,8 @@ def _snapshot_to_json(snap: UsageSnapshot) -> dict[str, Any]:
         "totalMessages": snap.total_messages,
         "todayCost": snap.today_cost,
         "todayTokens": snap.today_tokens,
+        "monthCost": snap.month_cost,
+        "monthTokens": snap.month_tokens,
         "weekCost": snap.week_cost,
         "weekTokens": snap.week_tokens,
         "sessionCost": snap.session_cost,
@@ -381,6 +385,8 @@ def _snapshot_from_json(raw: dict[str, Any]) -> UsageSnapshot:
         total_messages=int(raw.get("totalMessages") or 0),
         today_cost=float(raw.get("todayCost") or 0),
         today_tokens=int(raw.get("todayTokens") or 0),
+        month_cost=float(raw.get("monthCost") or 0),
+        month_tokens=int(raw.get("monthTokens") or 0),
         week_cost=float(raw.get("weekCost") or 0),
         week_tokens=int(raw.get("weekTokens") or 0),
         session_cost=float(raw.get("sessionCost") or 0),

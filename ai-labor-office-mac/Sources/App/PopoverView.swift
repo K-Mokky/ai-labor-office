@@ -230,10 +230,15 @@ struct PopoverView: View {
         let s = snapshot
         let tint = connection?.color ?? .accentColor
         return VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                StatCard(title: "전체 사용량", cost: s?.totalCost, tokens: s?.totalTokens,
-                         sub: lifetimeSub)
-                StatCard(title: "오늘 사용량", cost: s?.todayCost, tokens: s?.todayTokens, sub: nil)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    TokenCard(title: "오늘", tokens: s?.todayTokens, cost: s?.todayCost)
+                    TokenCard(title: "이번 달", tokens: s?.monthTokens, cost: s?.monthCost)
+                    TokenCard(title: "전체 기간", tokens: s?.totalTokens, cost: s?.totalCost)
+                }
+                if let lifetimeSub {
+                    Text("전체 기간 · \(lifetimeSub)").font(.caption2).foregroundStyle(.tertiary)
+                }
             }
             HStack(alignment: .top, spacing: 8) {
                 if connection?.source == .grok {
@@ -813,6 +818,27 @@ struct ClaudeLoginControls: View {
     private func send() {
         login.submit(code: code)
         code = ""
+    }
+}
+
+/// Token usage for one period: tokens first, the API-price estimate under it.
+private struct TokenCard: View {
+    let title: String
+    let tokens: Int?
+    let cost: Double?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text("\(tokens.map(fmtTokens) ?? "—") tok")
+                .font(.title3.bold()).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.7)
+            Text(cost.map(fmtCost) ?? "—")
+                .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
     }
 }
 

@@ -22,7 +22,8 @@ final class ProbeCache {
     private let interval: TimeInterval
     private let backoff: TimeInterval
     private var good: (windows: [LimitWindow], at: Date)?
-    private var nextLive = Date.distantPast
+    private var lastLive = Date.distantPast
+    private var lastFailed = false
     private var issue: String?
     private let lock = NSLock()
 
@@ -35,25 +36,30 @@ final class ProbeCache {
     func expire() {
         lock.lock()
         defer { lock.unlock() }
-        nextLive = .distantPast
+        lastLive = .distantPast
     }
 
-    func read(_ live: () -> LimitReport) -> LimitReport {
+    /// `interval` overrides the spacing after a good read for this call, so a
+    /// caller can read faster while the account is busy. A failed read always
+    /// waits out `backoff`.
+    func read(interval override: TimeInterval? = nil, _ live: () -> LimitReport) -> LimitReport {
         lock.lock()
         defer { lock.unlock() }
         let now = Date()
-        if now < nextLive {
+        let wait = lastFailed ? backoff : (override ?? interval)
+        if now < lastLive.addingTimeInterval(wait) {
             return LimitReport(windows: good.map { stamped($0, now: now) } ?? [], issue: issue)
         }
         let report = live()
+        lastLive = now
         if report.issue == nil, !report.windows.isEmpty, report.windows.allSatisfy({ $0.asOf == nil }) {
             good = (report.windows, now)
             issue = nil
-            nextLive = now.addingTimeInterval(interval)
+            lastFailed = false
             return report
         }
         issue = report.issue
-        nextLive = now.addingTimeInterval(backoff)
+        lastFailed = true
         guard let good else { return report }
         let kept = stamped(good, now: now)
         return kept.isEmpty ? report : LimitReport(windows: kept, issue: report.issue)

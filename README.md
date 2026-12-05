@@ -19,6 +19,8 @@
 - **AI 연결**: 첫 실행 때 연결 화면이 열립니다. 이 컴퓨터에서 감지된 AI 중 원하는 것만 연결하면 아이콘이 하나씩 생깁니다. 연결 하나가 AI 하나입니다. 색은 연결할 때 고를 수 있고, 기본은 민트입니다.
 - **게이지**: 아이콘은 사용률만큼 아래에서 위로 채워집니다. 100%면 아이콘이 가득 찹니다.
 - **사용률**: 세션·주간은 프로바이더가 알려 주는 한도를 그대로 씁니다. Claude는 5시간·7일, GPT는 5시간·주간, Gemini는 가장 많이 쓴 모델의 할당량, Grok은 주간 크레딧, Cursor는 결제 주기의 포함 사용량입니다. 한도를 읽지 못하면 역대 최대 대비로 돌아가고, 팝오버에 이유와 해결 방법(예: `claude auth login`)을 보여 줍니다. 오늘은 항상 최고 일간 대비입니다.
+- **갱신 주기**: 평소에는 60초마다 전체를 갱신합니다. Claude Code(CLI 또는 Claude 앱의 Code 세션)가 최근 2분 안에 로그를 썼으면 사용 중으로 보고 Claude만 5초마다 갱신합니다. 로컬 사용량은 5초마다, 한도 서버는 요청 제한(429) 때문에 30초에 한 번까지만 묻습니다. 웹 claude.ai는 로컬 기록이 없어 사용 중인지 알 수 없으므로 평소 주기를 따릅니다.
+- **토큰 사용량**: 팝오버 맨 위에 오늘·이번 달(1일부터)·전체 기간 토큰을 보여 주고, 그 아래에 공개 단가로 추정한 API 비용을 적습니다. 전체 기간은 각 AI가 디스크에 남긴 기록만큼입니다. Claude Code는 기본 설정에서 30일이 지난 대화 기록을 지웁니다.
 - **통계**: 아이콘을 누르면 해당 AI의 요약, 모델별 사용량, 기여 그래프가 열립니다. 연결이 여러 개면 전체 통계에서 합산도 볼 수 있습니다. API 비용 추정과 구독 한도는 단위가 다릅니다.
 - **로그인 유지**: Claude Code 토큰은 몇 시간이면 만료됩니다. 만료되면 앱이 `claude -p /usage`(모델을 부르지 않는 로컬 명령, 비용 0)를 15분에 한 번까지 실행해 CLI가 스스로 갱신하게 합니다. 리프레시 토큰은 쓸 때마다 바뀌므로 앱이 직접 쓰지 않습니다. CLI 로그인 자체가 끊겼으면 팝오버의 **Claude 로그인** 버튼을 누릅니다. 앱이 `claude auth login`을 띄우고, CLI가 브라우저 로그인을 받아 자기 자격 증명에 저장합니다. 브라우저가 CLI에 닿지 못하면 페이지에 나온 코드를 팝오버에 붙여넣습니다.
 - **로그인 시 자동 실행**: 설정에서 켤 수 있습니다.
@@ -117,11 +119,13 @@ ai-labor-office-windows/
 
 | AI | 사용량 (로컬 기록) | 한도 (공식 로그인) |
 |---|---|---|
-| Claude | Claude Code CLI 프로젝트 로그와 Claude 앱의 Code 세션 로그. 비용이 없으면 공개 단가로 추정 | Claude Code 로그인(Mac 키체인 `Claude Code-credentials`, 또는 `~/.claude/.credentials.json`)으로 5시간·7일 사용률. 만료되면 CLI가 스스로 갱신하게 함. 3분에 한 번 조회 |
+| Claude | Claude Code CLI 프로젝트 로그와 Claude 앱의 Code 세션 로그. 비용이 없으면 공개 단가로 추정 | Claude Code 로그인(Mac 키체인 `Claude Code-credentials`, 또는 `~/.claude/.credentials.json`)으로 5시간·7일 사용률. 만료되면 CLI가 스스로 갱신하게 함. 3분에 한 번 조회, Claude Code 사용 중에는 30초에 한 번 |
 | GPT | Codex CLI·Codex 앱의 세션 롤아웃 토큰 이벤트. 큰 폴더는 변경분만 다시 읽음 | `codex app-server`의 `account/rateLimits/read`(Codex가 자기 로그인으로 조회). 실패하면 세션 로그에 남은 마지막 사용률 |
 | Gemini | Gemini CLI 채팅 세션의 토큰·모델. 체크포인트 사본은 제외 | 실행 중인 Antigravity 언어 서버의 모델별 할당량, 그다음 Gemini CLI 로그인으로 Code Assist 할당량. 가장 많이 쓴 모델을 표시 |
 | Grok | Grok CLI 사용량 DB, 빌드 로그, 세션. 로그가 없으면 세션 곡선으로 추정. 표시 금액은 공개 단가 추정 | Grok CLI 로그인으로 주간 크레딧 사용률. 5시간 한도는 없음 |
 | Cursor | Cursor 상태 DB의 대화와 에이전트 트랜스크립트. 토큰이 없으면 텍스트 길이로 추정. 같은 대화는 한 번만 계산 | Cursor에 저장된 로그인으로 결제 주기 사용률. 갱신이 필요하면 메모리에서만 하고 DB에는 쓰지 않음 |
+
+**GJC(Gajae Code)**: `~/.gjc/agent/sessions/**/*.jsonl`의 응답마다 provider가 기록돼 있어, 그 provider의 AI 사용량에만 더합니다. `anthropic` → Claude, `openai-codex` → GPT, `google-gemini-cli`·`google-antigravity` → Gemini, `xai`·`grok-build` → Grok, `cursor` → Cursor입니다. 그 외 provider(게이트웨이·API 중계 등)는 어느 AI에도 넣지 않습니다. 세션 분기로 같은 응답이 두 파일에 남아도 `responseId`로 한 번만 쒉니다. 한도는 계정 단위라 따로 읽지 않습니다. GJC가 각 AI 공식 CLI와 같은 계정에 로그인돼 있으면 위 한도에 이미 포함됩니다. Anthropic 응답이 최근 2분 안에 기록된 GJC 세션도 Claude 사용 중으로 봅니다.
 
 ## 개인정보
 

@@ -92,7 +92,8 @@ class ProbeCache:
         self.interval = interval
         self.backoff = backoff
         self._good: tuple[list[LimitWindow], datetime] | None = None
-        self._next_live = 0.0
+        self._last_live: float | None = None
+        self._last_failed = False
         self._issue: str | None = None
         self._lock = threading.Lock()
 
@@ -106,26 +107,31 @@ class ProbeCache:
             if w.resets_at is None or w.resets_at > now
         ]
 
-    def read(self, live) -> LimitReport:
+    def read(self, live, interval: float | None = None) -> LimitReport:
+        """`interval` overrides the spacing after a good read for this call, so a
+        caller can read faster while the account is busy. A failed read always
+        waits out `backoff`."""
         with self._lock:
             now = datetime.now().astimezone()
-            if time.monotonic() < self._next_live:
+            wait = self.backoff if self._last_failed else (self.interval if interval is None else interval)
+            if self._last_live is not None and time.monotonic() < self._last_live + wait:
                 return LimitReport(self._stamped(now), self._issue)
             report = live()
+            self._last_live = time.monotonic()
             if report.issue is None and report.windows and all(w.as_of is None for w in report.windows):
                 self._good = (report.windows, now)
                 self._issue = None
-                self._next_live = time.monotonic() + self.interval
+                self._last_failed = False
                 return report
             self._issue = report.issue
-            self._next_live = time.monotonic() + self.backoff
+            self._last_failed = True
             kept = self._stamped(now)
             return LimitReport(kept, report.issue) if kept else report
 
     def expire(self) -> None:
         """Makes the next read go live, e.g. right after the user logs in again."""
         with self._lock:
-            self._next_live = 0.0
+            self._last_live = None
 
 
 # --- official CLIs ------------------------------------------------------------
@@ -218,7 +224,9 @@ def converse_cli(args: list[str], requests: list[dict], timeout: float, match) -
 # --- Claude quota ----------------------------------------------------------
 
 _CLAUDE_LOGIN = "아래 로그인 버튼을 누르거나 터미널에서 claude auth login 을 실행하세요."
+# 3분에 한 번. Claude Code가 로그를 쓰는 중이면 30초에 한 번. 429면 3분 쉬다.
 _claude_cache = ProbeCache(180, 180)
+CLAUDE_BUSY_INTERVAL = 30
 _claude_last_renewal = 0.0
 
 
@@ -294,8 +302,8 @@ def _claude_live() -> LimitReport:
     return LimitReport(issue="Claude 한도 서버가 응답하지 않았어요(요청 제한 또는 네트워크). 곧 다시 읽어요.")
 
 
-def fetch_claude_limits() -> LimitReport:
-    return _claude_cache.read(_claude_live)
+def fetch_claude_limits(busy: bool = False) -> LimitReport:
+    return _claude_cache.read(_claude_live, CLAUDE_BUSY_INTERVAL if busy else None)
 
 
 def claude_login_changed() -> None:

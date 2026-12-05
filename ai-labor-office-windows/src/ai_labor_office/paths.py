@@ -55,6 +55,11 @@ def claude_projects() -> Path:
     return home() / ".claude" / "projects"
 
 
+def gjc_sessions() -> Path:
+    """GJC(Gajae Code) 세션 기록. 모든 OS에서 홈 아래 같은 위치다."""
+    return home() / ".gjc" / "agent" / "sessions"
+
+
 def claude_credentials() -> Path:
     return home() / ".claude" / ".credentials.json"
 

@@ -25,9 +25,14 @@ enum ClaudeUsageProbe {
 
     /// The endpoint rate-limits bursts per account (other clients poll it
     /// too), and the 5h/7d meters move slowly: read live every 3 minutes.
+    /// While Claude Code is writing logs the meters move, so read every 30s;
+    /// a 429 still backs off 3 minutes.
     private static let cache = ProbeCache(interval: 180, backoff: 180)
+    static let busyInterval: TimeInterval = 30
 
-    static func fetch() -> LimitReport { cache.read(fetchLive) }
+    static func fetch(busy: Bool) -> LimitReport {
+        cache.read(interval: busy ? busyInterval : nil, fetchLive)
+    }
 
     /// Called after `claude auth login` succeeds: read the new login now.
     static func loginChanged() {

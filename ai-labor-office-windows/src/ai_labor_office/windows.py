@@ -99,7 +99,7 @@ class PopoverWindow(QWidget):
         self.gear_btn = QPushButton("설정")
         self.gear_btn.clicked.connect(self._toggle_settings)
         self.refresh_btn = QPushButton("새로고침")
-        self.refresh_btn.clicked.connect(self.state.refresh)
+        self.refresh_btn.clicked.connect(lambda: self.state.refresh())
         self.quit_btn = QPushButton("종료")
         self.quit_btn.clicked.connect(self.quit_requested.emit)
         for button in (self.stats_btn, self.gear_btn, self.refresh_btn, self.quit_btn):
@@ -217,10 +217,7 @@ class PopoverWindow(QWidget):
                 first, last, _days = snap.history_range
                 parts.append(f"{fmt_day_key(first)}–{fmt_day_key(last)}")
             sub = " · ".join(parts)
-        grid.addWidget(self._stat("전체 사용량", snap.total_cost if snap else None,
-                                  snap.total_tokens if snap else None, sub), 0, 0)
-        grid.addWidget(self._stat("오늘 사용량", snap.today_cost if snap else None,
-                                  snap.today_tokens if snap else None, None), 0, 1)
+        grid.addWidget(self._token_row(snap, sub), 0, 0, 1, 2)
         tint = qcolor(conn.color_hex)
         if conn.source == "grok":
             grid.addWidget(self._grok_products(tint), 1, 0)
@@ -298,6 +295,38 @@ class PopoverWindow(QWidget):
             button.clicked.connect(lambda: (login.start(), self.rebuild()))
             col.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
         return box
+
+    def _token_row(self, snap: UsageSnapshot | None, sub: str | None) -> QWidget:
+        """오늘·이번 달·전체 기간 토큰. 토큰이 위, API 추정 비용이 아래다."""
+        wrap = QWidget()
+        col = QVBoxLayout(wrap)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(4)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        periods = (
+            ("오늘", snap.today_tokens if snap else None, snap.today_cost if snap else None),
+            ("이번 달", snap.month_tokens if snap else None, snap.month_cost if snap else None),
+            ("전체 기간", snap.total_tokens if snap else None, snap.total_cost if snap else None),
+        )
+        for title, tokens, cost in periods:
+            frame = _card()
+            box = QVBoxLayout(frame)
+            box.setContentsMargins(10, 10, 10, 10)
+            cap = QLabel(title)
+            cap.setObjectName("cardTitle")
+            big = QLabel(f"{fmt_tokens(tokens) if tokens is not None else '—'} tok")
+            big.setObjectName("big")
+            detail = QLabel(fmt_cost(cost) if cost is not None else "—")
+            detail.setObjectName("dim")
+            box.addWidget(cap)
+            box.addWidget(big)
+            box.addWidget(detail)
+            row.addWidget(frame, 1)
+        col.addLayout(row)
+        if sub:
+            col.addWidget(_muted(f"전체 기간 · {sub}", dim=True))
+        return wrap
 
     def _stat(self, title, cost, tokens, sub, fraction=None, tint=None) -> QWidget:
         frame = _card()
@@ -824,11 +853,15 @@ class StatsWindow(QWidget):
         row2 = QHBoxLayout()
         row2.addWidget(self._box("사용일 평균 토큰", fmt_tokens(snap.average_daily_tokens) if snap else "—"))
         row2.addWidget(self._box("사용일 평균 비용", fmt_cost(snap.average_daily_cost) if snap else "—"))
-        today = "—"
+        col.addLayout(row2)
+        row3 = QHBoxLayout()
+        today = month = "—"
         if snap:
             today = f"{fmt_tokens(snap.today_tokens)} · {fmt_cost(snap.today_cost)}"
-        row2.addWidget(self._box("오늘", today))
-        col.addLayout(row2)
+            month = f"{fmt_tokens(snap.month_tokens)} · {fmt_cost(snap.month_cost)}"
+        row3.addWidget(self._box("오늘", today))
+        row3.addWidget(self._box("이번 달", month))
+        col.addLayout(row3)
         col.addWidget(_muted("API 추정 비용은 공개 단가로 환산한 값이에요. 구독 한도·크레딧과는 단위가 다릅니다.", dim=True))
         return wrap
 

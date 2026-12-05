@@ -45,6 +45,9 @@ struct UsageSnapshot: Codable {
     var todayCost: Double
     var todayTokens: Int
 
+    var monthCost: Double           // this calendar month
+    var monthTokens: Int
+
     var weekCost: Double
     var weekTokens: Int
 
@@ -511,6 +514,7 @@ extension UsageSnapshot {
             generatedAt: Date(),
             totalCost: 698.68, totalTokens: 434_490_000, totalMessages: 4444,
             todayCost: 12.34, todayTokens: 8_400_000,
+            monthCost: 210.40, monthTokens: 140_000_000,
             weekCost: 88.20, weekTokens: 61_000_000,
             sessionCost: 3.42, sessionTokens: 2_100_000,
             sessionStart: Date().addingTimeInterval(-3600),
