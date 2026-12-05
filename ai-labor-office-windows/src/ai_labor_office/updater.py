@@ -1,12 +1,17 @@
 """설치 페이지 버전 확인과 exe 교체.
 
 기준은 https://ai-labor-office.mokky.store/latest.json 이다.
-받은 exe는 지금 실행 중인 파일 옆으로 받고, 종료 뒤에 헬퍼가 교체한다.
+받은 exe는 ML-DSA-65(FIPS 204) 서명을 내장 공개키로 검증한 뒤에만
+지금 실행 중인 파일 옆으로 쓰고, 종료 뒤에 헬퍼가 교체한다.
+서명 형식은 tools/release_sign.py와 같아야 한다.
 연결·스냅샷은 %APPDATA%\\AI Labor Office 에 있으므로 교체해도 남지 않는다.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
 import os
 import subprocess
@@ -17,7 +22,31 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import urljoin
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import mldsa
+
 PAGE = "https://ai-labor-office.mokky.store/latest.json"
+
+# 업데이트 서명 공개키(ML-DSA-65). 개인키는 릴리스 담당자만 오프라인으로 가진다.
+UPDATE_PUBLIC_KEY = base64.b64decode(
+    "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"
+)
+UPDATE_CONTEXT = b"ai-labor-office/update/v1"
+
+
+def signed_message(platform: str, version: str, blob: bytes) -> bytes:
+    return f"{platform}\n{version}\n{hashlib.sha512(blob).hexdigest()}\n".encode()
+
+
+def verify_update(blob: bytes, version: str, signature: str, public_key: bytes = UPDATE_PUBLIC_KEY) -> bool:
+    """latest.json의 windows 서명이 이 파일·버전에 대한 것인지 확인한다."""
+    try:
+        sig = base64.b64decode(signature, validate=True)
+        key = mldsa.MLDSA65PublicKey.from_public_bytes(public_key)
+        key.verify(sig, signed_message("windows", version, blob), context=UPDATE_CONTEXT)
+    except (InvalidSignature, binascii.Error, ValueError):
+        return False
+    return True
 
 
 def parse_version(raw: str) -> list[int] | None:
@@ -44,7 +73,7 @@ def is_newer(a: list[int], b: list[int]) -> bool:
 
 # 네트워크 실패는 업데이트 없음으로 본다. 트레이를 멈추지 않기 위해서다.
 def check(current: str) -> dict | None:
-    """페이지 버전이 더 크면 {'tag', 'version', 'url'}을 돌려준다."""
+    """페이지 버전이 더 크면 {'tag', 'version', 'url', 'signature'}를 돌려준다."""
     req = urllib.request.Request(
         PAGE, headers={"Accept": "application/json", "User-Agent": "ai-labor-office"}
     )
@@ -63,7 +92,14 @@ def check(current: str) -> dict | None:
     tag = str(payload.get("tag") or f"v{version}")
     windows = payload.get("windows")
     url = urljoin(PAGE, windows) if isinstance(windows, str) and windows else None
-    return {"tag": tag, "version": version, "url": url}
+    signatures = payload.get("signatures")
+    signature = signatures.get("windows") if isinstance(signatures, dict) else None
+    return {
+        "tag": tag,
+        "version": ".".join(map(str, latest)),
+        "url": url,
+        "signature": signature if isinstance(signature, str) else None,
+    }
 
 
 def install(info: dict) -> str | None:
@@ -82,8 +118,11 @@ def install(info: dict) -> str | None:
             blob = resp.read()
     except OSError as exc:
         return f"다운로드 실패: {exc}"
-    if len(blob) < 100_000:
-        return "받은 파일이 너무 작습니다"
+    signature = info.get("signature")
+    if not isinstance(signature, str) or not signature:
+        return "설치 페이지에 업데이트 서명이 없어 설치하지 않았습니다"
+    if not verify_update(blob, str(info.get("version") or ""), signature):
+        return "업데이트 서명이 맞지 않아 설치하지 않았습니다"
     current = Path(sys.executable)
     dest = installer_path(current, str(info.get("version") or "new"))
     helper = Path(tempfile.gettempdir()) / "ai-labor-office-update.cmd"

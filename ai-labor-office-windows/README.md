@@ -48,4 +48,6 @@ Windows에서 `.\build.ps1`을 실행하면 `release\AILaborOffice.exe`가 생�
 
 다운로드 페이지는 저장소 루트의 `index.html`입니다. GitHub Pages 원본은 `/`이고, 커스텀 도메인은 `ai-labor-office.mokky.store`입니다. Mac 버튼은 루트 `release/AI-Labor-Office-<버전>.dmg`, Windows 버튼은 이 폴더의 `release/AILaborOffice.exe`를 받습니다.
 
+앱 내 업데이트는 받은 exe의 ML-DSA-65 서명(`latest.json`의 `signatures.windows`)을 내장 공개키로 검증한 뒤에만 교체합니다. 서명 방법은 루트 README의 「릴리스 서명」을 따릅니다. `build.ps1`은 Python의 OpenSSL이 3.5 미만이면 멈춥니다(양자내성 TLS 키 교환 X25519MLKEM768).
+
 요구 사항: Windows 10+, Python 3.11+.

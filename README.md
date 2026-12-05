@@ -24,7 +24,7 @@
 - **통계**: 아이콘을 누르면 해당 AI의 요약, 모델별 사용량, 기여 그래프가 열립니다. 연결이 여러 개면 전체 통계에서 합산도 볼 수 있습니다. API 비용 추정과 구독 한도는 단위가 다릅니다.
 - **로그인 유지**: Claude Code 토큰은 몇 시간이면 만료됩니다. 만료되면 앱이 `claude -p /usage`(모델을 부르지 않는 로컬 명령, 비용 0)를 15분에 한 번까지 실행해 CLI가 스스로 갱신하게 합니다. 리프레시 토큰은 쓸 때마다 바뀌므로 앱이 직접 쓰지 않습니다. CLI 로그인 자체가 끊겼으면 팝오버의 **Claude 로그인** 버튼을 누릅니다. 앱이 `claude auth login`을 띄우고, CLI가 브라우저 로그인을 받아 자기 자격 증명에 저장합니다. 브라우저가 CLI에 닿지 못하면 페이지에 나온 코드를 팝오버에 붙여넣습니다.
 - **로그인 시 자동 실행**: 설정에서 켤 수 있습니다.
-- **업데이트**: 실행 시와 이후 주기적으로 최신 릴리스를 확인합니다. 자동 설치는 설정에서 끌 수 있습니다. 업데이트가 끝나면 그 업데이트에 쓴 설치 파일(예: 3.2로 업데이트했다면 3.2 설치 파일) 하나만 지웁니다. 다른 파일은 건드리지 않습니다.
+- **업데이트**: 실행 시와 이후 주기적으로 최신 릴리스를 확인합니다. 자동 설치는 설정에서 끌 수 있습니다. 받은 설치 파일은 양자내성 서명(ML-DSA-65)을 앱에 내장된 공개키로 검증한 뒤에만 설치하고, 서명이 없거나 맞지 않으면 설치하지 않습니다. Mac에서 이 검증은 macOS 26 이상에서만 되므로, 그 아래 버전은 설치 페이지에서 직접 받습니다. 업데이트가 끝나면 그 업데이트에 쓴 설치 파일(예: 3.2로 업데이트했다면 3.2 설치 파일) 하나만 지웁니다. 다른 파일은 건드리지 않습니다.
 
 한도 소진율은 로컬 로그로 재현할 수 없습니다. 한도 단위가 달러가 아니고, 플랜 상한도 디스크에 없기 때문입니다. 그래서 한도는 항상 프로바이더에 묻고, 실패하면 마지막으로 읽은 값을 기준 시각과 함께 초기화 시각까지만 보여 줍니다.
 
@@ -98,6 +98,16 @@ Windows에서 `.\build.ps1`을 실행하면 `ai-labor-office-windows\release\AIL
 
 다운로드 페이지는 저장소 루트의 `index.html`입니다. GitHub Pages 원본은 `/`, 도메인은 `https://ai-labor-office.mokky.store`입니다. Mac 버튼은 `release/AI-Labor-Office-<버전>.dmg`, Windows 버튼은 `ai-labor-office-windows/release/AILaborOffice.exe`를 받습니다. 두 파일 모두 100MB를 넘으면 GitHub이 거부합니다.
 
+### 릴리스 서명
+
+앱 내 업데이트는 `latest.json`의 `signatures`(ML-DSA-65, FIPS 204)를 검증합니다. 서명 대상은 플랫폼·버전·파일 SHA-512라서, 다른 파일이나 다른 버전 번호를 붙인 파일은 거부됩니다. 개인키는 저장소와 CI에 두지 않고 릴리스 담당자 컴퓨터(`~/.config/ai-labor-office/update-signing-mldsa65.pem`)에만 둡니다. 잃어버리면 기존 앱이 새 버전을 자동 설치할 수 없으니 오프라인으로 백업합니다.
+
+1. DMG를 `release/AI-Labor-Office-<버전>.dmg`, exe를 `ai-labor-office-windows/release/AILaborOffice.exe`에 둡니다. exe가 없으면 `latest.json`에서 Windows 항목이 빠지고, Windows 앱은 그 버전을 자동 설치하지 않습니다.
+2. `pip install cryptography` 후 `python3 tools/release_sign.py sign --version <버전>`으로 `latest.json`을 작성·서명하고 커밋합니다.
+3. `v<버전>` 태그를 푸시합니다. Actions는 `release_sign.py verify`가 통과해야 GitHub Release를 만듭니다.
+
+Windows exe는 OpenSSL 3.5 이상인 Python으로만 빌드됩니다(`build.ps1`이 확인). 그래야 HTTPS가 서버가 지원할 때 양자내성 하이브리드 키 교환(X25519MLKEM768)을 씁니다. Mac은 macOS 26의 URLSession이 같은 키 교환을 기본으로 씁니다.
+
 코드 서명이 없어서 Windows SmartScreen이 실행을 막을 수 있습니다. 이 저장소에서 받은 파일만 실행하고, 차단되면 **추가 정보 → 실행**으로 진행합니다.
 
 ### 소스 구성
@@ -111,7 +121,7 @@ ai-labor-office-windows/
   release/              다운로드용 exe
 ```
 
-저장소 루트의 `index.html`, `CNAME`, `icon.png`, `release/`가 다운로드 페이지입니다.
+저장소 루트의 `index.html`, `CNAME`, `icon.png`, `release/`가 다운로드 페이지입니다. `tools/release_sign.py`는 릴리스 서명 도구입니다.
 
 ## 데이터 소스
 

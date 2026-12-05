@@ -21,7 +21,8 @@ from ai_labor_office.loaders import (
 )
 from ai_labor_office.models import LimitWindow, UsageSnapshot, fmt_cost, fmt_percent, fmt_tokens, pretty_model_name
 from ai_labor_office.pricing import detect_provider, estimate_cost
-from ai_labor_office.updater import helper_script, installer_path, is_newer, parse_version
+from ai_labor_office import updater
+from ai_labor_office.updater import helper_script, installer_path, is_newer, parse_version, verify_update
 
 
 def _now() -> datetime:
@@ -63,6 +64,98 @@ class FormatTests(unittest.TestCase):
         deletes = [line for line in script.split("\r\n") if line.startswith("del ")]
         self.assertEqual(deletes, ['del "%~f0"'])
         self.assertIn("if %tries% lss 15 goto retry", script)
+
+
+class UpdateSignatureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import base64
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        self.key = mldsa.MLDSA65PrivateKey.generate()
+        self.public = self.key.public_key().public_bytes_raw()
+        self.blob = b"MZ" + b"\x00" * 4096
+        self.b64 = base64.b64encode
+
+    def _sign(self, platform: str, version: str, blob: bytes, context: bytes = updater.UPDATE_CONTEXT) -> str:
+        sig = self.key.sign(updater.signed_message(platform, version, blob), context=context)
+        return self.b64(sig).decode()
+
+    def test_accepts_matching_signature(self) -> None:
+        sig = self._sign("windows", "3.4", self.blob)
+        self.assertTrue(verify_update(self.blob, "3.4", sig, self.public))
+
+    def test_rejects_tampered_file_version_platform_context(self) -> None:
+        sig = self._sign("windows", "3.4", self.blob)
+        self.assertFalse(verify_update(self.blob + b"!", "3.4", sig, self.public))
+        # 서명된 옛 파일에 더 높은 버전을 붙이는 다운그레이드를 막는다.
+        self.assertFalse(verify_update(self.blob, "9.9", sig, self.public))
+        self.assertFalse(verify_update(self.blob, "3.4", self._sign("mac", "3.4", self.blob), self.public))
+        self.assertFalse(verify_update(self.blob, "3.4", self._sign("windows", "3.4", self.blob, b"x"), self.public))
+
+    def test_rejects_other_key_and_garbage(self) -> None:
+        sig = self._sign("windows", "3.4", self.blob)
+        self.assertFalse(verify_update(self.blob, "3.4", sig))  # 내장 배포키와 다른 키
+        self.assertFalse(verify_update(self.blob, "3.4", "not base64!!", self.public))
+        self.assertFalse(verify_update(self.blob, "3.4", "", self.public))
+
+    def test_embedded_key_is_mldsa65_and_matches_mac(self) -> None:
+        import base64
+        import re
+
+        self.assertEqual(len(updater.UPDATE_PUBLIC_KEY), 1952)
+        swift = (Path(__file__).resolve().parents[2] / "ai-labor-office-mac" / "Sources" / "App" / "Updater.swift").read_text(encoding="utf-8")
+        mac_key = re.search(r'updatePublicKey = Data\(base64Encoded:\s*"([^"]+)"\)', swift).group(1)
+        self.assertEqual(base64.b64decode(mac_key), updater.UPDATE_PUBLIC_KEY)
+        self.assertIn(f'"{updater.UPDATE_CONTEXT.decode()}"', swift)
+
+    def test_install_refuses_unsigned_or_bad_signature(self) -> None:
+        from unittest import mock
+
+        class Resp:
+            def __init__(self, data: bytes) -> None:
+                self.data = data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self.data
+
+        info = {"version": "3.4", "url": "https://example.invalid/a.exe"}
+        with mock.patch.object(updater.sys, "frozen", True, create=True), \
+                mock.patch.object(updater.urllib.request, "urlopen", return_value=Resp(self.blob)), \
+                mock.patch.object(updater.Path, "write_bytes") as write, \
+                mock.patch.object(updater.subprocess, "Popen") as popen:
+            self.assertIn("서명이 없어", updater.install(dict(info, signature=None)))
+            bad = self._sign("windows", "3.4", self.blob)  # 내장 키가 아닌 키로 서명
+            self.assertIn("맞지 않아", updater.install(dict(info, signature=bad)))
+            write.assert_not_called()
+            popen.assert_not_called()
+
+    def test_check_reads_windows_signature_and_normalizes_version(self) -> None:
+        from unittest import mock
+
+        payload = json.dumps({"version": "v9.03", "windows": "w/a.exe",
+                              "signatures": {"mac": "M", "windows": "W"}}).encode()
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return payload
+
+        with mock.patch.object(updater.urllib.request, "urlopen", return_value=Resp()):
+            info = updater.check("3.3")
+        self.assertEqual(info["version"], "9.3")
+        self.assertEqual(info["signature"], "W")
+        self.assertEqual(info["url"], "https://ai-labor-office.mokky.store/w/a.exe")
 
 
 class PricingTests(unittest.TestCase):

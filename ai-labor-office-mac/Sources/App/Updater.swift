@@ -1,8 +1,11 @@
 import SwiftUI
 import AppKit
+import CryptoKit
 
 /// 최신 GitHub Release 태그가 앱 버전보다 크면 DMG를 받아 번들을 바꾸고 다시 실행한다.
 /// 버전 비교는 점 단위 정수다. v2.9와 v2.9.1은 다르다.
+/// DMG는 latest.json의 ML-DSA-65(FIPS 204) 서명을 내장 공개키로 검증한 뒤에만
+/// 마운트한다. 서명 형식은 tools/release_sign.py와 같아야 한다.
 @MainActor
 final class Updater: ObservableObject {
 
@@ -10,6 +13,7 @@ final class Updater: ObservableObject {
         let tag: String            // e.g. "v2.3"
         let version: [Int]         // e.g. [2, 3]
         let dmgURL: URL
+        let signature: Data?       // latest.json signatures.mac
         var versionText: String { version.map(String.init).joined(separator: ".") }
     }
 
@@ -26,6 +30,31 @@ final class Updater: ObservableObject {
     static let repo = "K-Mokky/ai-labor-office"
     /// 설치 페이지가 게시하는 버전. GitHub Release 태그와 별도로, 페이지의 latest.json이 기준이다.
     static let pageLatest = URL(string: "https://ai-labor-office.mokky.store/latest.json")!
+
+    /// 업데이트 서명 공개키(ML-DSA-65). 개인키는 릴리스 담당자만 오프라인으로 가진다.
+    nonisolated static let updatePublicKey = Data(base64Encoded:
+        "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")!
+    nonisolated static let updateContext = Data("ai-labor-office/update/v1".utf8)
+
+    nonisolated static func signedMessage(version: String, fileSHA512 digest: SHA512.Digest) -> Data {
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return Data("mac\n\(version)\n\(hex)\n".utf8)
+    }
+
+    /// latest.json의 mac 서명이 이 DMG·버전에 대한 것인지 확인한다.
+    nonisolated static func verifyUpdate(_ file: URL, version: String, signature: Data?,
+                                         publicKey: Data = updatePublicKey) throws {
+        guard let signature else { throw err("설치 페이지에 업데이트 서명이 없어 설치하지 않았습니다") }
+        guard #available(macOS 26, *) else {
+            throw err("업데이트 서명(ML-DSA) 검증은 macOS 26 이상에서만 돼요 — 설치 페이지에서 직접 받아 주세요")
+        }
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        let message = signedMessage(version: version, fileSHA512: SHA512.hash(data: data))
+        let key = try MLDSA65.PublicKey(rawRepresentation: publicKey)
+        guard key.isValidSignature(signature, for: message, context: updateContext) else {
+            throw err("업데이트 서명이 맞지 않아 설치하지 않았습니다")
+        }
+    }
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var lastChecked: Date?
@@ -118,15 +147,18 @@ final class Updater: ObservableObject {
         let versionText = (obj["version"] as? String) ?? (obj["tag"] as? String) ?? ""
         guard let version = parse(versionText) else { throw err("설치 페이지 버전이 아닙니다: \(versionText)") }
         let tag = (obj["tag"] as? String) ?? "v\(version.map(String.init).joined(separator: "."))"
+        let signature = ((obj["signatures"] as? [String: Any])?["mac"] as? String)
+            .flatMap { Data(base64Encoded: $0) }
         if let mac = obj["mac"] as? String,
            let url = URL(string: mac, relativeTo: pageLatest)?.absoluteURL {
-            return Release(tag: tag, version: version, dmgURL: url)
+            return Release(tag: tag, version: version, dmgURL: url, signature: signature)
         }
-        return try await fetchReleaseAsset(tag: tag, version: version)
+        return try await fetchReleaseAsset(tag: tag, version: version, signature: signature)
     }
 
     /// latest.json에 DMG 경로가 없으면 같은 태그의 GitHub Release 에셋을 쓴다.
-    private static func fetchReleaseAsset(tag: String, version: [Int]) async throws -> Release {
+    private static func fetchReleaseAsset(tag: String, version: [Int],
+                                          signature: Data?) async throws -> Release {
         var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases/tags/\(tag)")!)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.timeoutInterval = 15
@@ -153,7 +185,7 @@ final class Updater: ObservableObject {
             return rank(a.0) < rank(b.0)
         })?.1
         guard let dmg else { throw err("릴리스 \(tag)에 .dmg 에셋이 없습니다") }
-        return Release(tag: tag, version: version, dmgURL: dmg)
+        return Release(tag: tag, version: version, dmgURL: dmg, signature: signature)
     }
 
     // MARK: - Install
@@ -165,6 +197,14 @@ final class Updater: ObservableObject {
         Task {
             do {
                 let dmg = try await Self.download(release.dmgURL, version: release.versionText)
+                do {
+                    try await Task.detached {
+                        try Self.verifyUpdate(dmg, version: release.versionText, signature: release.signature)
+                    }.value
+                } catch {
+                    try? FileManager.default.removeItem(at: dmg)
+                    throw error
+                }
                 phase = .installing(release)
                 let target: URL
                 do {
